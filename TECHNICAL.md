@@ -9,7 +9,7 @@ player, packaging, conformance.
 Apps ──play──▶ [AES67 Out] ─loopback─▶ daemon ─▶ RTP sender (PTP-paced) ─▶ network
 Network ─▶ RTP receiver ─jitter buffer─▶ daemon ─▶ [AES67 In] ─loopback─▶ apps record
         Daemon: PTP slave ─▶ clock discipline (custom property) ─▶ driver clock
-        Daemon: NMOS IS-04/05 node · IS-12/BCP-008 · IS-13 · web UI
+        Daemon: NMOS IS-04/05 node · IS-08 · IS-12/BCP-008 · IS-13 · web UI
 ```
 
 - **`AES67VSC.driver`** (AudioServerPlugIn, runs inside coreaudiod): **one visible
@@ -85,7 +85,8 @@ free channel mapping:
   (add via the "+" tile, remove on the tile itself). Routing is deliberately
   simple: per tile you choose the number of channels (senders) or the maximum
   number of channels (receivers) and the **first device channel** on the 64-channel
-  device — the block maps contiguously. Labels edit in place (via IS-13), a
+  device — the block maps contiguously (a map set through IS-08 that is not a
+  block shows as "custom map"). Labels edit in place (via IS-13), a
   "Details" view offers transport settings, SDP, the NMOS sender browser and
   manual SDP connect. (The API still accepts arbitrary `channel_map`s.)
 - The daemon runs as **"AES67eleven.app"** (`/Applications`) with a **menu bar
@@ -152,6 +153,37 @@ servo is hardened against them, but bare metal remains clearly better.
 - BCP-002-02 tag names are versioned (`urn:x-nmos:tag:asset:…/v1.0`); node and
   device carry manufacturer, product and instance-id, the device also function.
 - IS-13 test suite (garethsb `is-13-annotation-tests`): **0 fails**.
+
+### IS-08 channel mapping
+
+`/x-nmos/channelmapping/v1.0/` on the NMOS port, advertised on the device as
+`urn:x-nmos:control:cm-ctrl/v1.0`. It controls the same routing as the stream
+tiles in the web UI; a change on either side shows on the other.
+
+| | id | channels | routable from |
+|---|---|---|---|
+| Input | `playout` | 64: what apps play to the device (and the players) | |
+| Input | `rx-…`, one per receiver | the receiver's channels; `parent` is the receiver | |
+| Output | `record` | 64: what apps record from the device | the receivers, or unrouted |
+| Output | `tx-…`, one per sender | the sender's channels; `sourceid` is its source | `playout`, or unrouted |
+
+- Stream ids derive from the stream's persistent `uid`, so they stay the same
+  while the stream exists. A sender that plays a built-in test signal instead of
+  the device has no output.
+- Every input can be reordered freely (`reordering: true`, `block_size: 1`). One
+  receiver channel can feed several record channels; an unrouted channel is silence.
+- Activations: immediate, scheduled relative and scheduled absolute (TAI). An
+  output with a pending activation answers `423` to further requests. A map is
+  applied while the streams keep running; senders and receivers are not restarted.
+- An activation gives the device a new IS-04 version, and the source of every
+  changed sender output too. Its channel labels follow the map (`Ch 3`, `Unrouted`).
+- The map is stored per stream as `channel_map` in the config. A sender entry is
+  a device channel or `null`. A receiver entry is a device channel, `null`, or a
+  list of device channels. Maps set in the web UI may overlap: the later
+  receiver is heard while it delivers audio, and IS-08 reports it as the owner.
+  An IS-08 activation on `record` rewrites the receiver maps without overlap.
+- AMWA nmos-testing IS-08-01 and IS-08-02: **0 fails** (the re-ordering and block
+  constraint tests do not apply, no input has such a constraint).
 
 ## Verification
 

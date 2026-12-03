@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <cstdint>
 #include <cstring>
@@ -8,11 +9,13 @@
 #include "audio/sources.h"
 #include "coreaudio/spsc_ring.h"
 #include "driver_iface.h"
+#include "routing.h"
 
 namespace aes67vsc
 {
     /** One sender's pick of the capture device: an arbitrary channel map
-    *   (stream channel i <- device channel map[i]) out of "AES67 Out". The
+    *   (stream channel i <- device channel map[i], or unrouted = silence)
+    *   out of "AES67 Out". The map can change while audio runs (IS-08). The
     *   capture drain pushes via the fanout, the sender's ptp-paced loop pulls
     *   through the audio::Source interface. Both sides tick on the
     *   ptp-disciplined device clock, but the drain delivers in chunks whose
@@ -24,15 +27,19 @@ namespace aes67vsc
     {
         public:
             explicit TxTap(std::vector<uint32_t> vMap) :
-                m_vMap(SanitizeMap(std::move(vMap))),
-                m_ring(8192, m_vMap.size()),
-                m_vSlice(256 * m_vMap.size())
-            {}
+                m_nCount(SanitizeMap(vMap).size()),
+                m_ring(8192, m_nCount),
+                m_vSlice(256 * m_nCount)
+            {
+                StoreMap(vMap);
+            }
 
             //--- producer side (capture drain thread) ---
             void Push(const float* pDeviceFrames, size_t nFrames)
             {
-                const size_t nCount = m_vMap.size();
+                const size_t nCount = m_nCount;
+                uint32_t aMap[kMaxStreamChannels];
+                for(size_t nCh = 0; nCh < nCount; nCh++) { aMap[nCh] = m_aMap[nCh].load(std::memory_order_relaxed); }
                 const size_t nCushion = m_nCushion.load(std::memory_order_relaxed);
                 const size_t nBefore = m_ring.FillFrames();
                 if(nCushion > 0)
@@ -68,7 +75,7 @@ namespace aes67vsc
                         float* pDst = m_vSlice.data() + nFrame*nCount;
                         for(size_t nCh = 0; nCh < nCount; nCh++)
                         {
-                            pDst[nCh] = pSrc[m_vMap[nCh]];
+                            pDst[nCh] = aMap[nCh] < kChannels ? pSrc[aMap[nCh]] : 0.0f;
                         }
                     }
                     m_nPushed += m_ring.PushFrames(m_vSlice.data(), nChunk);
@@ -105,7 +112,7 @@ namespace aes67vsc
             //--- sender side (audio::Source) ---
             bool Read(float* pInterleaved, size_t nFrames) override
             {
-                const size_t nCount = m_vMap.size();
+                const size_t nCount = m_nCount;
                 size_t nGot = m_ring.PopFrames(pInterleaved, nFrames);
                 if(nGot < nFrames)
                 {
@@ -118,12 +125,25 @@ namespace aes67vsc
             std::string Describe() const override
             {
                 std::string s = "AES67 Out ch";
-                for(auto nCh : m_vMap) { s += " " + std::to_string(nCh+1); }
+                for(auto nCh : Map()) { s += nCh < kChannels ? " " + std::to_string(nCh+1) : " -"; }
                 return s;
             }
-            size_t Channels() const override { return m_vMap.size(); }
+            size_t Channels() const override { return m_nCount; }
 
-            const std::vector<uint32_t>& Map() const { return m_vMap; }
+            std::vector<uint32_t> Map() const
+            {
+                std::vector<uint32_t> vMap(m_nCount);
+                for(size_t nCh = 0; nCh < m_nCount; nCh++) { vMap[nCh] = m_aMap[nCh].load(std::memory_order_relaxed); }
+                return vMap;
+            }
+            /** re-route while audio runs. The channel count is fixed for the
+            *   life of the tap (the sender's rtp format depends on it). **/
+            bool SetMap(const std::vector<uint32_t>& vMap)
+            {
+                if(vMap.size() != m_nCount) { return false; }
+                StoreMap(vMap);
+                return true;
+            }
             void SetMaxFill(size_t nFrames) { m_nMaxFill = nFrames; }
             /** frames the ring should still hold when the next chunk arrives.
             *   0 = off: the producer delivers evenly (gateway, self paced). **/
@@ -135,15 +155,24 @@ namespace aes67vsc
             size_t FillFrames() const { return m_ring.FillFrames(); }
 
         private:
-            static std::vector<uint32_t> SanitizeMap(std::vector<uint32_t> vMap)
+            static std::vector<uint32_t>& SanitizeMap(std::vector<uint32_t>& vMap)
             {
                 if(vMap.empty()) { vMap = {0, 1}; }
                 if(vMap.size() > kMaxStreamChannels) { vMap.resize(kMaxStreamChannels); }
-                for(auto& nCh : vMap) { nCh = std::min(nCh, kChannels-1); }
                 return vMap;
             }
+            void StoreMap(const std::vector<uint32_t>& vMap)
+            {
+                for(size_t nCh = 0; nCh < m_nCount; nCh++)
+                {
+                    m_aMap[nCh].store(vMap[nCh] < kChannels ? vMap[nCh] : routing::kUnrouted,
+                                      std::memory_order_relaxed);
+                }
+            }
 
-            const std::vector<uint32_t> m_vMap;     //stream ch i <- device ch map[i]
+            const size_t m_nCount;
+            //stream ch i <- device ch map[i], routing::kUnrouted = silence
+            std::array<std::atomic<uint32_t>, kMaxStreamChannels> m_aMap{};
             SpscRing m_ring;
             std::vector<float> m_vSlice;    //io-proc scratch, no allocation in Push
             std::atomic<uint64_t> m_nUnderruns{0};
@@ -189,7 +218,10 @@ namespace aes67vsc
                 auto pTaps = std::atomic_load(&m_pTaps);
                 for(const auto& pTap : *pTaps)
                 {
-                    for(auto nCh : pTap->Map()) { nMask |= 1ull << nCh; }
+                    for(auto nCh : pTap->Map())
+                    {
+                        if(nCh < kChannels) { nMask |= 1ull << nCh; }
+                    }
                 }
                 return nMask;
             }

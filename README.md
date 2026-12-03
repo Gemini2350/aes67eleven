@@ -19,7 +19,7 @@ Linux as a Docker gateway.
 - **Up to 64 senders and 64 receivers**, up to 8 channels each (L24 or L16,
   1 ms), placed anywhere on the device channels.
 - **ST 2022-7** seamless redundancy on two interfaces.
-- **NMOS**: IS-04, IS-05, IS-12, IS-13, BCP-008 sender and receiver monitors.
+- **NMOS**: IS-04, IS-05, IS-08, IS-12, IS-13, BCP-008 sender and receiver monitors.
 - **Web UI** with stream tiles, level meters and PTP status, plus a four-deck
   WAV/MP3 player and a local monitor output.
 - **Linux / Docker gateway** for amd64 and arm64.

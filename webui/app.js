@@ -106,8 +106,10 @@ function updateStreamBank(el, stream, vals64) {
     const fp = JSON.stringify(map);
     if (el.dataset.fp !== fp) {
         el.dataset.fp = fp;
-        el.innerHTML = map.map(ch =>
-            `<div class="bar" title="Device channel ${ch + 1}"><i></i><b>${ch + 1}</b></div>`).join("")
+        //null = this stream channel is not routed (possible through IS-08)
+        el.innerHTML = map.map(ch => ch == null
+            ? `<div class="bar" title="Not routed"><i></i><b>–</b></div>`
+            : `<div class="bar" title="Device channel ${ch + 1}"><i></i><b>${ch + 1}</b></div>`).join("")
             || `<span class="sub">no channels</span>`;
     }
     const bars = el.children;
@@ -975,7 +977,7 @@ const blockMap = (start, channels) => Array.from({length: channels}, (_, i) => s
 /* lowest start channel where a block of n channels is unused by streams of the same kind */
 function firstFreeStart(list, channels) {
     const used = new Set();
-    list.forEach(s => (s.channel_map || []).forEach(ch => used.add(ch)));
+    list.forEach(s => (s.channel_routes ? s.channel_routes.flat() : s.channel_map || []).forEach(ch => used.add(ch)));
     for (let start = 0; start + channels <= 64; start++) {
         if (blockMap(start, channels).every(ch => !used.has(ch))) return start;
     }
@@ -1099,8 +1101,10 @@ function updateTile(kind, tile, s) {
     setIfIdle(tile.querySelector(".t-label"), cfg.label || "");
     setIfIdle(tile.querySelector(".t-ch"), map.length || 1);
     setIfIdle(tile.querySelector(".t-start"), (map[0] ?? 0) + 1);
+    //a receiver channel can land on several device channels (IS-08)
+    const fanned = (s.channel_routes || []).some(r => r.length > 1);
     tile.querySelector(".t-range").textContent = !map.length ? "" :
-        isContiguous(map) ? `→ device ch ${map[0] + 1}–${map[map.length - 1] + 1}` : "→ custom map";
+        isContiguous(map) && !fanned ? `→ device ch ${map[0] + 1}–${map[map.length - 1] + 1}` : "→ custom map";
 
     let cls = "off", text, fmt, addr;
     const legs = (s.legs || []).filter(l => l.multicast).map(l => `${l.multicast}:${l.port}`).join(" · ");

@@ -1,4 +1,5 @@
 #pragma once
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cmath>
@@ -17,23 +18,28 @@
 
 namespace aes67vsc
 {
-    /** One receiver's landing zone on "AES67 In": stream channel i lands on
-    *   device channel map[i] (arbitrary matrix routing). The receiver's playout
-    *   loop writes blocking (that backpressure paces it); the mixer's render
-    *   pass pops and scatters the slice.
+    /** One receiver's landing zone on "AES67 In": a list of routes (stream
+    *   channel -> device channel, arbitrary matrix routing). The routes can
+    *   change while audio runs (IS-08). The receiver's playout loop writes
+    *   blocking (that backpressure paces it); the mixer's render pass pops
+    *   and scatters the slice.
     **/
     class RxTap : public pan::audio::Sink
     {
         public:
-            explicit RxTap(std::vector<uint32_t> vMap) :
-                m_vMap(SanitizeMap(std::move(vMap))),
-                m_ring(8192, m_vMap.size())
+            struct Route { uint8_t nStream; uint8_t nDevice; };
+            using Routes = std::vector<Route>;
+
+            explicit RxTap(size_t nChannels) :
+                m_nWidth(std::clamp<size_t>(nChannels, 1, kMaxStreamChannels)),
+                m_ring(8192, m_nWidth),
+                m_pRoutes(std::make_shared<const Routes>())
             {}
 
             //--- receiver side (audio::Sink) ---
             bool Write(const float* pInterleaved, size_t nFrames, size_t nChannels, double dGainDb) override
             {
-                const size_t nWidth = m_vMap.size();
+                const size_t nWidth = m_nWidth;
                 float fGain = static_cast<float>(std::pow(10.0, dGainDb/20.0));
                 if(m_vScratch.size() < nFrames*nWidth) { m_vScratch.resize(nFrames*nWidth); }
                 size_t nCopy = std::min(nChannels, nWidth);
@@ -65,7 +71,7 @@ namespace aes67vsc
             /** pop up to nFrames of this slice and scatter onto the device buffer **/
             void Render(float* pDeviceFrames, size_t nFrames)
             {
-                const size_t nWidth = m_vMap.size();
+                auto pRoutes = std::atomic_load(&m_pRoutes);
                 float aFrame[kMaxStreamChannels];
                 for(size_t nFrame = 0; nFrame < nFrames; nFrame++)
                 {
@@ -75,28 +81,31 @@ namespace aes67vsc
                         return;     //rest of the slice stays silent (pre-zeroed)
                     }
                     float* pOut = pDeviceFrames + nFrame*kChannels;
-                    for(size_t nCh = 0; nCh < nWidth; nCh++)
+                    for(const auto& route : *pRoutes)
                     {
-                        pOut[m_vMap[nCh]] = aFrame[nCh];
+                        pOut[route.nDevice] = aFrame[route.nStream];
                     }
                 }
             }
 
             void SetExpectAudio(bool bExpect) { m_bExpectAudio.store(bExpect); }
             void Shutdown() { m_bRun.store(false); }
-            const std::vector<uint32_t>& Map() const { return m_vMap; }
-
-        private:
-            static std::vector<uint32_t> SanitizeMap(std::vector<uint32_t> vMap)
+            size_t Channels() const { return m_nWidth; }
+            /** the device channels this tap feeds **/
+            void SetRoutes(Routes vRoutes)
             {
-                if(vMap.empty()) { vMap = {0, 1}; }
-                if(vMap.size() > kMaxStreamChannels) { vMap.resize(kMaxStreamChannels); }
-                for(auto& nCh : vMap) { nCh = std::min(nCh, kChannels-1); }
-                return vMap;
+                vRoutes.erase(std::remove_if(vRoutes.begin(), vRoutes.end(), [this](const Route& route)
+                {
+                    return route.nStream >= m_nWidth || route.nDevice >= kChannels;
+                }), vRoutes.end());
+                std::atomic_store(&m_pRoutes, std::shared_ptr<const Routes>(
+                    std::make_shared<const Routes>(std::move(vRoutes))));
             }
 
-            const std::vector<uint32_t> m_vMap;     //stream ch i -> device ch map[i]
+        private:
+            const size_t m_nWidth;          //stream channels
             SpscRing m_ring;
+            std::shared_ptr<const Routes> m_pRoutes;
             std::vector<float> m_vScratch;
             std::atomic<bool> m_bRun{true};
             std::atomic<bool> m_bExpectAudio{false};

@@ -46,6 +46,7 @@ add_library(aes67-common STATIC
     common/audio/meters.cpp
     common/nmos/node.cpp
     common/nmos/connection.cpp
+    common/nmos/channelmapping.cpp
     common/nmos/is12.cpp
     common/nmos/dnssd.cpp
     common/web/server.cpp

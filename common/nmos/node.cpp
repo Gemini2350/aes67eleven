@@ -229,6 +229,13 @@ void NmosNode::Touch(const std::string& sId)
     m_mapStamps[sId].sVersion.clear();
 }
 
+void NmosNode::MappingChanged(const std::vector<std::string>& vSourceIds)
+{
+    Touch(m_sDeviceId);
+    for(const auto& sId : vSourceIds) { Touch(sId); }
+    BumpVersion();
+}
+
 void NmosNode::BumpVersion()
 {
     //something changed: wake the registration loop. which resources actually
@@ -384,6 +391,11 @@ json NmosNode::BuildDevice() const
                                   {"href", "http://"+sIp+":"+std::to_string(m_nPort)+"/x-nmos/connection/v1.1"}});
         js["controls"].push_back({{"type", "urn:x-nmos:control:ncp/v1.0"},
                                   {"href", "ws://"+sIp+":"+std::to_string(m_nPort)+"/x-nmos/ncp/v1.0"}});
+        if(m_bMapping)
+        {
+            js["controls"].push_back({{"type", "urn:x-nmos:control:cm-ctrl/v1.0"},
+                                      {"href", "http://"+sIp+":"+std::to_string(m_nPort)+"/x-nmos/channelmapping/v1.0/"}});
+        }
     }
     return Stamp(js);
 }
@@ -393,11 +405,12 @@ json NmosNode::BuildSource(size_t n) const
     auto jsSender = SenderConfig(n);
     int nChannels = jsSender.value("channels", 8);
     int nOffset = jsSender.value("channel_offset", int(n)*8);
-    //channel_map (matrix routing) wins over the contiguous offset
+    //channel_map (matrix routing) wins over the contiguous offset. a null
+    //entry is an unrouted channel (is-08): it is still part of the source
     std::vector<int> vMap;
-    if(jsSender.contains("channel_map") && jsSender["channel_map"].is_array())
+    if(jsSender.contains("channel_map") && jsSender["channel_map"].is_array() && !jsSender["channel_map"].empty())
     {
-        for(const auto& jsCh : jsSender["channel_map"]) { vMap.push_back(jsCh.get<int>()); }
+        for(const auto& jsCh : jsSender["channel_map"]) { vMap.push_back(jsCh.is_number() ? jsCh.get<int>() : -1); }
     }
     else
     {
@@ -422,7 +435,7 @@ json NmosNode::BuildSource(size_t n) const
         //is-04 schema: undefined channel symbols are U01..U64 (two digits)
         char sSymbol[8];
         snprintf(sSymbol, sizeof(sSymbol), "U%02zu", nCh+1);
-        js["channels"].push_back({{"label", "Ch " + std::to_string(vMap[nCh]+1)},
+        js["channels"].push_back({{"label", vMap[nCh] < 0 ? std::string("Unrouted") : "Ch " + std::to_string(vMap[nCh]+1)},
                                   {"symbol", sSymbol}});
     }
     return Stamp(js);
@@ -573,6 +586,12 @@ bool NmosNode::Start(int nPort, const std::vector<std::string>& vInterfaces, Cal
     m_pConnection->Register(m_pServer);
     m_pIs12 = std::make_unique<Is12Server>(*this);
     m_pIs12->Register(m_pServer);
+    if(callbacks.mapping)
+    {
+        m_pMapping = std::make_unique<ChannelMappingApi>(*this, std::move(callbacks.mapping));
+        m_pMapping->Register(m_pServer);
+        m_bMapping = true;
+    }
     RegisterNodeApi();
     RegisterAnnotationApi();
 
@@ -599,6 +618,8 @@ void NmosNode::StopLocked()
     }
     m_pConnection.reset();
     m_pIs12.reset();
+    m_bMapping = false;
+    m_pMapping.reset();     //joins its scheduler; pending activations end here
 }
 
 bool NmosNode::RegisterAll(const std::string& sRegistryUrl, bool bOnlyChanged)
@@ -827,9 +848,11 @@ void NmosNode::RegisterNodeApi()
         return 200;
     }, this);
 
-    mg_set_request_handler(m_pServer, "/x-nmos$", [](mg_connection* pConn, void*) -> int
+    mg_set_request_handler(m_pServer, "/x-nmos$", [](mg_connection* pConn, void* pUser) -> int
     {
-        SendJson(pConn, 200, json::array({"annotation/", "node/", "connection/"}));
+        json jsApis = json::array({"annotation/", "node/", "connection/"});
+        if(static_cast<NmosNode*>(pUser)->m_bMapping) { jsApis.push_back("channelmapping/"); }
+        SendJson(pConn, 200, jsApis);
         return 200;
     }, this);
 }

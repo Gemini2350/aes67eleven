@@ -9,6 +9,7 @@
 #include <thread>
 #include <vector>
 #include "json.hpp"
+#include "channelmapping.h"
 #include "rtp/sdp.h"
 
 struct mg_context;
@@ -42,6 +43,8 @@ namespace pan::nmos
                 std::function<void(size_t, bool, const std::optional<rtp::SdpSession>&)> onReceiver;
                 //sender index: master_enable
                 std::function<void(size_t, bool)> onSender;
+                //is-08 channel mapping; left empty the api is not offered
+                ChannelMappingApi::Callbacks mapping;
             };
 
             NmosNode(ptp::PtpClient& ptpClient,
@@ -72,6 +75,8 @@ namespace pan::nmos
             Is12Server* GetIs12() { return m_pIs12.get(); }
             ConnectionApi* GetConnection() { return m_pConnection.get(); }
             void BumpVersion();     //something changed -> wake the registration loop
+            //the channel mapping changed: new version for the device and these sources
+            void MappingChanged(const std::vector<std::string>& vSourceIds);
 
             //resource builders (also served by the node api)
             nlohmann::json BuildSelf() const;
@@ -107,6 +112,8 @@ namespace pan::nmos
             mg_context* m_pServer = nullptr;
             std::unique_ptr<ConnectionApi> m_pConnection;
             std::unique_ptr<Is12Server> m_pIs12;
+            std::unique_ptr<ChannelMappingApi> m_pMapping;
+            std::atomic<bool> m_bMapping{false};    //api offered (device control)
 
             int m_nPort = 8080;
             std::vector<std::string> m_vInterfaces;

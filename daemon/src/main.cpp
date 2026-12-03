@@ -8,6 +8,7 @@
 #include <mutex>
 #include <netinet/in.h>
 #include <random>
+#include <map>
 #include <set>
 #include <sstream>
 #include <sys/socket.h>
@@ -30,6 +31,7 @@
 #endif
 #include "driver_iface.h"
 #include "player.h"
+#include "bridge/routing.h"
 #include "log.h"
 #ifdef __APPLE__
 #include "menubar.h"
@@ -89,26 +91,9 @@ namespace
         return js.contains(sKey) && js[sKey].is_array() ? js[sKey] : json::array();
     }
 
-    /** the channel map routes stream channels onto the 64ch device matrix;
-    *   without an explicit map the contiguous offset+channels block applies **/
-    std::vector<uint32_t> MapFromEntry(const json& jsEntry, size_t nIndex)
-    {
-        std::vector<uint32_t> vMap;
-        if(jsEntry.contains("channel_map") && jsEntry["channel_map"].is_array())
-        {
-            for(const auto& jsCh : jsEntry["channel_map"])
-            {
-                if(jsCh.is_number()) { vMap.push_back(uint32_t(std::max(0, jsCh.get<int>()))); }
-            }
-        }
-        if(vMap.empty())
-        {
-            auto nOffset = size_t(std::max(0, jsEntry.value("channel_offset", int(nIndex)*8)));
-            auto nCount = size_t(std::clamp(jsEntry.value("channels", 8), 1, int(kMaxStreamChannels)));
-            for(size_t nCh = 0; nCh < nCount; nCh++) { vMap.push_back(uint32_t(nOffset + nCh)); }
-        }
-        return vMap;
-    }
+    //is-08 ids of the two device sides (the streams derive theirs from their uid)
+    const char* const kPlayoutId = "playout";   //input: what apps play to the device
+    const char* const kRecordId = "record";     //output: what apps record from it
 
     /** a sender's tap, buffered for how its frames arrive on this platform **/
     std::shared_ptr<TxTap> NewTxTap(std::vector<uint32_t> vMap)
@@ -355,6 +340,31 @@ int main(int argc, char** argv)
     std::vector<std::shared_ptr<TxTap>> vTxTaps;
     std::vector<std::shared_ptr<RxTap>> vRxTaps;
     std::mutex topologyMutex;
+    //read-modify-write of the stream arrays in the config (web actions, is-08).
+    //never held across ApplyTopology: that waits for the nmos handlers
+    std::mutex routeConfigMutex;
+
+    //hand every receiver tap the device channels it feeds. caller holds
+    //topologyMutex. maps set in the web ui may overlap: the mixer renders the
+    //taps in receiver order, so a later receiver covers an earlier one while
+    //it delivers audio (two receivers on one pair work as a fallback)
+    auto ApplyRxRoutes = [&]()
+    {
+        auto jsReceivers = StreamArray("receivers");
+        for(size_t n = 0; n < vRxTaps.size(); n++)
+        {
+            RxTap::Routes vRoutes;
+            if(n < jsReceivers.size())
+            {
+                auto vMap = routing::ReceiverMap(jsReceivers[n], n);
+                for(size_t nCh = 0; nCh < vMap.size(); nCh++)
+                {
+                    for(auto nDevice : vMap[nCh]) { vRoutes.push_back({uint8_t(nCh), uint8_t(nDevice)}); }
+                }
+            }
+            vRxTaps[n]->SetRoutes(std::move(vRoutes));
+        }
+    };
 
     auto BuildStreams = [&]()
     {
@@ -368,14 +378,15 @@ int main(int argc, char** argv)
         auto jsReceivers = StreamArray("receivers");
         for(size_t n = 0; n < jsSenders.size() && n < kMaxStreams; n++)
         {
-            vTxTaps.push_back(NewTxTap(MapFromEntry(jsSenders[n], n)));
+            vTxTaps.push_back(NewTxTap(routing::SenderMap(jsSenders[n], n)));
             vSenders.push_back(std::make_unique<rtp::RtpSender>(ptpClient));
         }
         for(size_t n = 0; n < jsReceivers.size() && n < kMaxStreams; n++)
         {
-            vRxTaps.push_back(std::make_shared<RxTap>(MapFromEntry(jsReceivers[n], n)));
+            vRxTaps.push_back(std::make_shared<RxTap>(routing::ReceiverMap(jsReceivers[n], n).size()));
             vReceivers.push_back(std::make_unique<rtp::RtpReceiver>(ptpClient, *vRxTaps.back()));
         }
+        ApplyRxRoutes();
         txFanout.SetTaps(vTxTaps);
         rxMixer.SetTaps(vRxTaps);
 
@@ -401,9 +412,17 @@ int main(int argc, char** argv)
         int nLeft = 0, nRight = 1;
         if(nStream < jsReceivers.size())
         {
-            auto vMap = MapFromEntry(jsReceivers[nStream], nStream);
-            nLeft = int(vMap[0]);
-            nRight = int(vMap.size() > 1 ? vMap[1] : vMap[0]);
+            //the first two channels of that stream that land on the device
+            std::vector<int> vTargets;
+            for(const auto& vChannel : routing::ReceiverMap(jsReceivers[nStream], nStream))
+            {
+                if(!vChannel.empty()) { vTargets.push_back(int(vChannel[0])); }
+            }
+            if(!vTargets.empty())
+            {
+                nLeft = vTargets[0];
+                nRight = vTargets.size() > 1 ? vTargets[1] : vTargets[0];
+            }
         }
         monitor.SetChannels(nLeft, nRight);
         if(Config::Get().GetValue<bool>("monitor.enabled", false))
@@ -681,6 +700,220 @@ int main(int argc, char** argv)
         ApplySender(n, *vSenders[n], vTxTaps[n].get(), sFilesDir);
         node.BumpVersion();
     };
+
+    //---- is-08 channel mapping ----
+    //inputs:  "playout" (the 64 channels apps play to the device) and one per receiver
+    //outputs: "record" (the 64 channels apps record from the device) and one per
+    //         sender that streams the device. senders take channels from the
+    //         playout, the record side takes channels from the receivers.
+    auto DeviceSender = [](const json& jsSender) { return jsSender.value("source", "device") == "device"; };
+    callbacks.mapping.getIo = [&]() -> json
+    {
+        auto jsSenders = StreamArray("senders");
+        auto jsReceivers = StreamArray("receivers");
+        auto Channels = [](size_t nCount)
+        {
+            json js = json::array();
+            for(size_t nCh = 0; nCh < nCount; nCh++)
+            {
+                json jsChannel;
+                jsChannel["label"] = "Ch " + std::to_string(nCh + 1);
+                js.push_back(jsChannel);
+            }
+            return js;
+        };
+        auto Properties = [](const std::string& sName, const std::string& sDescription)
+        {
+            json js;
+            js["name"] = sName;
+            js["description"] = sDescription;
+            return js;
+        };
+        json jsFree;                            //no input constraints anywhere
+        jsFree["reordering"] = true;
+        jsFree["block_size"] = 1;
+
+        json jsInputs = json::object();
+        json jsOutputs = json::object();
+        {
+            json& jsPlayout = jsInputs[kPlayoutId];
+            jsPlayout["properties"] = Properties("Playout", kGatewayEngine
+                ? "Player bus of the gateway"
+                : "Audio that applications play to the AES67eleven device");
+            jsPlayout["parent"]["id"] = nullptr;
+            jsPlayout["parent"]["type"] = nullptr;
+            jsPlayout["channels"] = Channels(kChannels);
+            jsPlayout["caps"] = jsFree;
+        }
+        json jsFromReceivers = json::array();
+        for(size_t n = 0; n < jsReceivers.size() && n < node.ReceiverCount(); n++)
+        {
+            auto sId = routing::StreamId("rx-", jsReceivers[n], n);
+            auto sLabel = jsReceivers[n].value("label", "");
+            json& jsInput = jsInputs[sId];
+            jsInput["properties"] = Properties(sLabel.empty() ? "Receiver " + std::to_string(n + 1) : sLabel,
+                                               "Channels received by receiver " + std::to_string(n + 1));
+            jsInput["parent"]["id"] = node.ReceiverId(n);
+            jsInput["parent"]["type"] = "receiver";
+            jsInput["channels"] = Channels(routing::ReceiverMap(jsReceivers[n], n).size());
+            jsInput["caps"] = jsFree;
+            jsFromReceivers.push_back(sId);
+        }
+        jsFromReceivers.push_back(nullptr);     //channels may stay unrouted
+        {
+            json& jsRecord = jsOutputs[kRecordId];
+            jsRecord["properties"] = Properties("Record", kGatewayEngine
+                ? "Receive bus of the gateway (meters and local monitor)"
+                : "Audio that applications record from the AES67eleven device");
+            jsRecord["source_id"] = nullptr;
+            jsRecord["channels"] = Channels(kChannels);
+            jsRecord["caps"]["routable_inputs"] = jsFromReceivers;
+        }
+        for(size_t n = 0; n < jsSenders.size() && n < node.SenderCount(); n++)
+        {
+            if(!DeviceSender(jsSenders[n])) { continue; }   //test signals are not mapped
+            auto sLabel = jsSenders[n].value("label", "");
+            json& jsOutput = jsOutputs[routing::StreamId("tx-", jsSenders[n], n)];
+            jsOutput["properties"] = Properties(sLabel.empty() ? "Sender " + std::to_string(n + 1) : sLabel,
+                                                "Channels streamed by sender " + std::to_string(n + 1));
+            jsOutput["source_id"] = node.SourceId(n);
+            jsOutput["channels"] = Channels(routing::SenderMap(jsSenders[n], n).size());
+            jsOutput["caps"]["routable_inputs"] = json::array({kPlayoutId, nullptr});
+        }
+        json jsIo;
+        jsIo["inputs"] = jsInputs;
+        jsIo["outputs"] = jsOutputs;
+        return jsIo;
+    };
+    callbacks.mapping.getMap = [&]() -> json
+    {
+        std::lock_guard<std::mutex> lg(topologyMutex);
+        auto jsSenders = StreamArray("senders");
+        auto jsReceivers = StreamArray("receivers");
+        auto Entry = [](const json& jsInput, const json& jsIndex)
+        {
+            json js;
+            js["input"] = jsInput;
+            js["channel_index"] = jsIndex;
+            return js;
+        };
+        json jsMap = json::object();
+        const auto aRecord = routing::BuildRecordMap(jsReceivers);
+        const size_t nReceivers = std::min<size_t>(jsReceivers.size(), node.ReceiverCount());
+        for(size_t nDevice = 0; nDevice < kChannels; nDevice++)
+        {
+            const auto& route = aRecord[nDevice];
+            jsMap[kRecordId][std::to_string(nDevice)] = route.nReceiver >= 0 && size_t(route.nReceiver) < nReceivers
+                ? Entry(routing::StreamId("rx-", jsReceivers[size_t(route.nReceiver)], size_t(route.nReceiver)), route.nChannel)
+                : Entry(nullptr, nullptr);
+        }
+        for(size_t n = 0; n < jsSenders.size() && n < node.SenderCount(); n++)
+        {
+            if(!DeviceSender(jsSenders[n])) { continue; }
+            auto vMap = n < vTxTaps.size() ? vTxTaps[n]->Map() : routing::SenderMap(jsSenders[n], n);
+            json& jsOutput = jsMap[routing::StreamId("tx-", jsSenders[n], n)];
+            for(size_t nCh = 0; nCh < vMap.size(); nCh++)
+            {
+                jsOutput[std::to_string(nCh)] = vMap[nCh] < kChannels ? Entry(kPlayoutId, vMap[nCh])
+                                                                     : Entry(nullptr, nullptr);
+            }
+        }
+        return jsMap;
+    };
+    callbacks.mapping.applyMap = [&](const json& jsAction) -> std::string
+    {
+        //the api has validated the request against getIo; this resolves it
+        //onto the streams and commits all of it or nothing
+        bool bRecordChanged = false;
+        {
+            std::lock_guard<std::mutex> cfg(routeConfigMutex);
+            std::lock_guard<std::mutex> lg(topologyMutex);
+            auto jsSenders = StreamArray("senders");
+            auto jsReceivers = StreamArray("receivers");
+            auto aRecord = routing::BuildRecordMap(jsReceivers);
+            std::map<size_t, std::vector<uint32_t>> mapSenders;     //index -> new map
+
+            for(const auto& [sOutput, jsChannels] : jsAction.items())
+            {
+                if(sOutput == kRecordId)
+                {
+                    for(const auto& [sChannel, jsEntry] : jsChannels.items())
+                    {
+                        auto nDevice = size_t(std::stoul(sChannel));
+                        if(nDevice >= kChannels) { return "record has no channel " + sChannel; }
+                        if(jsEntry["input"].is_null()) { aRecord[nDevice] = {}; continue; }
+                        auto sInput = jsEntry["input"].get<std::string>();
+                        auto nIndex = jsEntry["channel_index"].get<size_t>();
+                        size_t nReceiver = 0;
+                        for(; nReceiver < jsReceivers.size(); nReceiver++)
+                        {
+                            if(routing::StreamId("rx-", jsReceivers[nReceiver], nReceiver) == sInput) { break; }
+                        }
+                        if(nReceiver >= jsReceivers.size() ||
+                           nIndex >= routing::ReceiverMap(jsReceivers[nReceiver], nReceiver).size())
+                        {
+                            return "input '" + sInput + "' cannot feed record channel " + sChannel;
+                        }
+                        aRecord[nDevice] = {int(nReceiver), int(nIndex)};
+                    }
+                    bRecordChanged = true;
+                    continue;
+                }
+                size_t nSender = 0;
+                for(; nSender < jsSenders.size(); nSender++)
+                {
+                    if(DeviceSender(jsSenders[nSender]) &&
+                       routing::StreamId("tx-", jsSenders[nSender], nSender) == sOutput) { break; }
+                }
+                if(nSender >= jsSenders.size()) { return "unknown output '" + sOutput + "'"; }
+                auto it = mapSenders.find(nSender);
+                if(it == mapSenders.end())
+                {
+                    it = mapSenders.emplace(nSender, nSender < vTxTaps.size()
+                        ? vTxTaps[nSender]->Map() : routing::SenderMap(jsSenders[nSender], nSender)).first;
+                }
+                for(const auto& [sChannel, jsEntry] : jsChannels.items())
+                {
+                    auto nCh = size_t(std::stoul(sChannel));
+                    if(nCh >= it->second.size()) { return "output '" + sOutput + "' has no channel " + sChannel; }
+                    if(jsEntry["input"].is_null()) { it->second[nCh] = routing::kUnrouted; continue; }
+                    auto nIndex = jsEntry["channel_index"].get<size_t>();
+                    if(jsEntry["input"] != kPlayoutId || nIndex >= kChannels)
+                    {
+                        return "only the playout can feed output '" + sOutput + "'";
+                    }
+                    it->second[nCh] = uint32_t(nIndex);
+                }
+            }
+
+            if(bRecordChanged)
+            {
+                //every device channel has one owner now - overlaps between
+                //receiver maps are gone after this
+                for(size_t n = 0; n < jsReceivers.size(); n++)
+                {
+                    auto nChannels = routing::ReceiverMap(jsReceivers[n], n).size();
+                    jsReceivers[n]["channel_map"] = routing::ReceiverMapJson(aRecord, n, nChannels);
+                    jsReceivers[n]["channels"] = int(nChannels);
+                }
+                Config::Get().SetValue("receivers", jsReceivers);
+                ApplyRxRoutes();
+            }
+            if(!mapSenders.empty())
+            {
+                for(const auto& [nSender, vMap] : mapSenders)
+                {
+                    jsSenders[nSender]["channel_map"] = routing::SenderMapJson(vMap);
+                    jsSenders[nSender]["channels"] = int(vMap.size());
+                    if(nSender < vTxTaps.size()) { vTxTaps[nSender]->SetMap(vMap); }
+                }
+                Config::Get().SetValue("senders", jsSenders);
+            }
+        }
+        if(bRecordChanged) { ApplyMonitor(); }     //the monitored receiver's channels may have moved
+        return "";
+    };
+
     bool bNmosUp = false;
     if(Config::Get().GetValue<bool>("nmos.enabled", true))
     {
@@ -777,6 +1010,7 @@ int main(int argc, char** argv)
         js["receiver"]["gain_db"] = Config::Get().GetValue<double>("receiver.gain_db", 0.0);
         js["senders"] = json::array();
         js["receivers"] = json::array();
+        const auto jsTxConfig = StreamArray("senders");
         for(size_t n = 0; n < vSenders.size(); n++)
         {
             auto jsSender = vSenders[n]->GetStatusJson();
@@ -784,18 +1018,35 @@ int main(int argc, char** argv)
             jsSender["id"] = node.SenderCount() > n ? node.SenderId(n) : "";
             jsSender["source_id"] = node.SenderCount() > n ? node.SourceId(n) : "";
             jsSender["flow_id"] = node.SenderCount() > n ? node.FlowId(n) : "";
-            jsSender["channel_map"] = vTxTaps[n]->Map();
+            jsSender["channel_map"] = routing::SenderMapJson(vTxTaps[n]->Map());
+            //the map may have changed since the sender was configured
+            if(n < jsTxConfig.size() && jsTxConfig[n].value("source", "device") == "device")
+            {
+                jsSender["source"] = vTxTaps[n]->Describe();
+            }
             jsSender["tap_fill"] = vTxTaps[n]->FillFrames();
             jsSender["tap_underruns"] = vTxTaps[n]->Underruns();
             jsSender["tap_trimmed"] = vTxTaps[n]->Trimmed();
             js["senders"].push_back(jsSender);
         }
+        const auto jsRxConfig = StreamArray("receivers");
         for(size_t n = 0; n < vReceivers.size(); n++)
         {
             auto jsReceiver = vReceivers[n]->GetStatusJson();
             jsReceiver["index"] = n;
             jsReceiver["id"] = node.ReceiverCount() > n ? node.ReceiverId(n) : "";
-            jsReceiver["channel_map"] = vRxTaps[n]->Map();
+            //channel_map: the first device channel per stream channel (null =
+            //not routed); channel_routes: all of them (is-08 allows several)
+            jsReceiver["channel_map"] = json::array();
+            jsReceiver["channel_routes"] = json::array();
+            if(n < jsRxConfig.size())
+            {
+                for(const auto& vChannel : routing::ReceiverMap(jsRxConfig[n], n))
+                {
+                    jsReceiver["channel_map"].push_back(vChannel.empty() ? json(nullptr) : json(vChannel[0]));
+                    jsReceiver["channel_routes"].push_back(vChannel);
+                }
+            }
             jsReceiver["tap_fill"] = vRxTaps[n]->DelayFrames();
             jsReceiver["tap_underruns"] = vRxTaps[n]->Underruns();
             js["receivers"].push_back(jsReceiver);
@@ -877,6 +1128,7 @@ int main(int argc, char** argv)
         {
             auto sType = jsBody.value("type", "receiver");
             const char* sKey = sType == "sender" ? "senders" : "receivers";
+            std::unique_lock<std::mutex> cfg(routeConfigMutex);
             auto jsStreams = StreamArray(sKey);
             if(jsStreams.size() >= kMaxStreams) { return {{"error", "stream limit reached"}}; }
 
@@ -928,6 +1180,7 @@ int main(int argc, char** argv)
             }
             jsStreams.push_back(jsEntry);
             Config::Get().SetValue(sKey, jsStreams);
+            cfg.unlock();
             ApplyTopology();
             return {{"ok", true}, {"index", nIndex}};
         }
@@ -935,11 +1188,14 @@ int main(int argc, char** argv)
         {
             auto sType = jsBody.value("type", "receiver");
             const char* sKey = sType == "sender" ? "senders" : "receivers";
-            auto jsStreams = StreamArray(sKey);
-            auto nIndex = size_t(jsBody.value("index", -1));
-            if(nIndex >= jsStreams.size()) { return {{"error", "unknown stream index"}}; }
-            jsStreams.erase(nIndex);
-            Config::Get().SetValue(sKey, jsStreams);
+            {
+                std::lock_guard<std::mutex> cfg(routeConfigMutex);
+                auto jsStreams = StreamArray(sKey);
+                auto nIndex = size_t(jsBody.value("index", -1));
+                if(nIndex >= jsStreams.size()) { return {{"error", "unknown stream index"}}; }
+                jsStreams.erase(nIndex);
+                Config::Get().SetValue(sKey, jsStreams);
+            }
             ApplyTopology();
             return {{"ok", true}};
         }
@@ -947,40 +1203,54 @@ int main(int argc, char** argv)
         {
             auto sType = jsBody.value("type", "receiver");
             const char* sKey = sType == "sender" ? "senders" : "receivers";
+            std::unique_lock<std::mutex> cfg(routeConfigMutex);
             auto jsStreams = StreamArray(sKey);
             auto nIndex = size_t(jsBody.value("index", -1));
             if(nIndex >= jsStreams.size()) { return {{"error", "unknown stream index"}}; }
-            if(!jsBody.contains("channel_map") || !jsBody["channel_map"].is_array())
+            if(!jsBody.contains("channel_map") || !jsBody["channel_map"].is_array() ||
+               jsBody["channel_map"].empty() || jsBody["channel_map"].size() > kMaxStreamChannels)
             {
-                return {{"error", "channel_map array required"}};
+                return {{"error", "channel_map array with 1 to 8 entries required"}};
             }
             jsStreams[nIndex]["channel_map"] = jsBody["channel_map"];
             jsStreams[nIndex]["channels"] = int(jsBody["channel_map"].size());
             Config::Get().SetValue(sKey, jsStreams);
 
-            //fast path: only the affected stream is rebuilt - nmos keeps
-            //running (resource ids are stable, the channel list re-registers
-            //asynchronously via the version bump)
+            //fast path: nmos keeps running (resource ids are stable, the
+            //channel list re-registers asynchronously via the version bump).
+            //with an unchanged channel count the stream is re-routed while it
+            //runs; otherwise only that stream is rebuilt
             {
                 std::lock_guard<std::mutex> lg(topologyMutex);
-                auto vMap = MapFromEntry(jsStreams[nIndex], nIndex);
                 if(sType == "sender" && nIndex < vSenders.size())
                 {
-                    vSenders[nIndex]->Stop();               //stop reader before the tap swap
-                    vTxTaps[nIndex] = NewTxTap(vMap);
-                    txFanout.SetTaps(vTxTaps);
-                    ApplySender(nIndex, *vSenders[nIndex], vTxTaps[nIndex].get(), sFilesDir);
+                    auto vMap = routing::SenderMap(jsStreams[nIndex], nIndex);
+                    if(!vTxTaps[nIndex]->SetMap(vMap))
+                    {
+                        vSenders[nIndex]->Stop();               //stop reader before the tap swap
+                        vTxTaps[nIndex] = NewTxTap(vMap);
+                        txFanout.SetTaps(vTxTaps);
+                        ApplySender(nIndex, *vSenders[nIndex], vTxTaps[nIndex].get(), sFilesDir);
+                    }
                 }
                 else if(sType == "receiver" && nIndex < vReceivers.size())
                 {
-                    vReceivers[nIndex]->Stop();             //stop writer before the tap swap
-                    vRxTaps[nIndex]->Shutdown();
-                    vRxTaps[nIndex] = std::make_shared<RxTap>(vMap);
-                    rxMixer.SetTaps(vRxTaps);
-                    vReceivers[nIndex]->SetSink(*vRxTaps[nIndex]);      //object stays - nmos threads hold it
+                    auto nChannels = routing::ReceiverMap(jsStreams[nIndex], nIndex).size();
+                    if(nChannels != vRxTaps[nIndex]->Channels())
+                    {
+                        vReceivers[nIndex]->Stop();             //stop writer before the tap swap
+                        vRxTaps[nIndex]->Shutdown();
+                        vRxTaps[nIndex] = std::make_shared<RxTap>(nChannels);
+                        rxMixer.SetTaps(vRxTaps);
+                        vReceivers[nIndex]->SetSink(*vRxTaps[nIndex]);      //object stays - nmos threads hold it
+                    }
+                    ApplyRxRoutes();
                 }
             }
-            node.BumpVersion();
+            cfg.unlock();
+            //is-08: the map changed outside of the api - same version bumps
+            node.MappingChanged(sType == "sender" && nIndex < node.SenderCount()
+                                ? std::vector<std::string>{node.SourceId(nIndex)} : std::vector<std::string>{});
             ApplyMonitor();     //the monitored receiver's channels may have moved
             return {{"ok", true}};
         }
