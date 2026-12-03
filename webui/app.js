@@ -847,6 +847,24 @@ function loadPlayerFiles() {
     }).catch(() => {});
 }
 
+/* a patch from before the pair selector (or set through the api) that is not
+   one of the fixed pairs stays visible as an extra entry until it is changed */
+function syncPair(el, left, right) {
+    const isPair = left % 2 === 0 && right === left + 1;
+    const custom = el.querySelector("option[data-custom]");
+    if (isPair) {
+        if (custom) custom.remove();
+        el.value = String(left);
+        return;
+    }
+    const label = (left + 1) + " / " + (right + 1);
+    const opt = custom || el.insertBefore(document.createElement("option"), el.firstChild);
+    opt.dataset.custom = "1";
+    opt.value = "custom";
+    opt.textContent = label;
+    el.value = "custom";
+}
+
 function renderPlayers() {
     const decks = status.players || [];
     const host = $("pl-decks");
@@ -854,7 +872,9 @@ function renderPlayers() {
 
     if (!host.dataset.built) {
         host.dataset.built = "1";
-        const chOpts = Array.from({length: 64}, (_, i) => `<option value="${i}">${i + 1}</option>`).join("");
+        //stereo pairs 1+2, 3+4 ... - the value is the left channel (0-based)
+        const pairOpts = Array.from({length: 32}, (_, i) =>
+            `<option value="${i * 2}">${i * 2 + 1} + ${i * 2 + 2}</option>`).join("");
         host.innerHTML = decks.map((d, n) => `
             <div class="card wide pl-deck" id="pl-${n}">
                 <h2>Player ${n + 1} <span class="sub pl-file"></span></h2>
@@ -865,8 +885,7 @@ function renderPlayers() {
                     <label class="inline"><input type="checkbox" class="pl-loop"> Loop</label>
                     <label class="inline" title="Load and play this file automatically when the service starts"><input type="checkbox" class="pl-auto"> Auto-play</label>
                     <label class="inline">Gain <input class="pl-gain" size="4"> dB</label>
-                    <label class="inline">L → ch <select class="pl-chl">${chOpts}</select></label>
-                    <label class="inline">R → ch <select class="pl-chr">${chOpts}</select></label>
+                    <label class="inline" title="Device channel pair the player mixes onto (left + right)">Channels <select class="pl-pair">${pairOpts}</select></label>
                 </div>
                 <div class="pl-progress"><div class="pl-fill"></div></div>
                 <div class="sub pl-time">–</div>
@@ -891,10 +910,11 @@ function renderPlayers() {
                 api("/api/action/player-set", "POST", {player: n, autostart: e.target.checked});
             card.querySelector(".pl-gain").onchange = e =>
                 api("/api/action/player-set", "POST", {player: n, gain_db: parseFloat(e.target.value) || 0});
-            card.querySelector(".pl-chl").onchange = e =>
-                api("/api/action/player-set", "POST", {player: n, ch_left: parseInt(e.target.value, 10)});
-            card.querySelector(".pl-chr").onchange = e =>
-                api("/api/action/player-set", "POST", {player: n, ch_right: parseInt(e.target.value, 10)});
+            card.querySelector(".pl-pair").onchange = e => {
+                const left = parseInt(e.target.value, 10);
+                if (isNaN(left)) return;
+                api("/api/action/player-set", "POST", {player: n, ch_left: left, ch_right: left + 1});
+            };
             card.querySelector(".pl-progress").onclick = e => {
                 const d = deckStatus();
                 if (!d.duration_s) return;
@@ -919,8 +939,7 @@ function renderPlayers() {
                       [".pl-loop", el => { el.checked = !!d.loop; }],
                       [".pl-auto", el => { el.checked = !!d.autostart; }],
                       [".pl-gain", el => { el.value = d.gain_db; }],
-                      [".pl-chl",  el => { el.value = d.ch_left; }],
-                      [".pl-chr",  el => { el.value = d.ch_right; }]];
+                      [".pl-pair", el => syncPair(el, d.ch_left, d.ch_right)]];
         for (const [cls, apply] of SYNC) {
             const el = card.querySelector(cls);
             if (document.activeElement !== el) apply(el);
