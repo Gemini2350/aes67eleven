@@ -3,6 +3,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <filesystem>
 #include <arpa/inet.h>
 #include <ifaddrs.h>
 #include <mutex>
@@ -297,8 +298,22 @@ int main(int argc, char** argv)
     LOG_INFO("main") << "aes67-vsc-daemon " << APP_VERSION << " config " << sConfig;
 
     auto sFilesDir = Config::Get().GetValue<std::string>("web.audio_files_path", "");
+#ifdef __APPLE__
     if(sFilesDir.empty()) { sFilesDir = sSupportDir + "/audio-files"; }
-    mkdir(sFilesDir.c_str(), 0755);
+#else
+    //no setting (e.g. a container started without a config): next to the
+    //config file, which is the mounted volume
+    if(sFilesDir.empty())
+    {
+        auto nSlash = sConfig.find_last_of('/');
+        sFilesDir = (nSlash == std::string::npos ? std::string(".") : sConfig.substr(0, nSlash)) + "/audio-files";
+    }
+#endif
+    {
+        std::error_code ec;
+        std::filesystem::create_directories(sFilesDir, ec);
+        if(ec) { LOG_WARN("main") << "audio files folder " << sFilesDir << ": " << ec.message(); }
+    }
 
     //---- file players (web ui "player" page, mixed onto the 64ch tx bus) ----
     std::array<PlayerDeck, kPlayers> playerDecks;

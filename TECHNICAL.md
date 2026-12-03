@@ -133,7 +133,9 @@ cd docker && docker compose up -d       # or: image gemini2350/aes67eleven-gw:la
 Mandatory: `network_mode: host` (multicast/PTP/DNS-SD); recommended:
 `cap_add: [SYS_NICE]` plus an rtprio ulimit for stable packet pacing. Config lives
 in the volume at `/data/config.json` (see `docker/config.example.json` — set a
-unique `uuid_seed` per host!). Note: inside a VM, PTP suffers from vCPU stalls; the
+unique `uuid_seed` per host!). Uploaded player files go to `web.audio_files_path`,
+by default `audio-files` next to the config. Mount the same folder or volume to
+`/data` when you recreate the container, otherwise it starts empty. Note: inside a VM, PTP suffers from vCPU stalls; the
 servo is hardened against them, but bare metal remains clearly better.
 
 ## NMOS / AMWA conformance

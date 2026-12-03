@@ -1,4 +1,5 @@
 #include "server.h"
+#include <cstdio>
 #include <dirent.h>
 #include <fstream>
 #include "civetweb.h"
@@ -17,6 +18,15 @@ namespace
                          "Cache-Control: no-store\r\nContent-Length: %zu\r\nConnection: close\r\n\r\n",
                   nStatus, nStatus < 300 ? "OK" : "Error", sBody.size());
         mg_write(pConn, sBody.data(), sBody.size());
+    }
+
+    //what the players can decode, whatever the case of the extension
+    bool IsAudioFile(const std::string& sName)
+    {
+        if(sName.size() <= 4) { return false; }
+        std::string sExt = sName.substr(sName.size()-4);
+        for(auto& c : sExt) { c = char(tolower(static_cast<unsigned char>(c))); }
+        return sExt == ".wav" || sExt == ".mp3";
     }
 
     std::string ReadBody(mg_connection* pConn)
@@ -182,10 +192,7 @@ int WebServer::HandleApi(mg_connection* pConn)
             while(dirent* pEntry = readdir(pDir))
             {
                 std::string sName(pEntry->d_name);
-                if(sName.size() > 4 && (sName.substr(sName.size()-4) == ".wav" || sName.substr(sName.size()-4) == ".mp3"))
-                {
-                    jsFiles.push_back(sName);
-                }
+                if(IsAudioFile(sName)) { jsFiles.push_back(sName); }
             }
             closedir(pDir);
         }
@@ -199,7 +206,16 @@ int WebServer::HandleApi(mg_connection* pConn)
             SendJson(pConn, 400, {{"error", "bad name"}});
             return 200;
         }
-        std::ofstream ofs(m_sFilesDir + "/" + sName, std::ios::binary);
+        if(!IsAudioFile(sName))
+        {
+            SendJson(pConn, 415, {{"error", "only .wav and .mp3 files"}});
+            return 200;
+        }
+        //write next to the target and rename when complete: a failed upload
+        //leaves nothing behind, and a deck never loads half a file
+        const auto sPath = m_sFilesDir + "/" + sName;
+        const auto sPart = sPath + ".part";
+        std::ofstream ofs(sPart, std::ios::binary);
         char buffer[16384];
         int nRead;
         size_t nTotal = 0;
@@ -207,6 +223,14 @@ int WebServer::HandleApi(mg_connection* pConn)
         {
             ofs.write(buffer, nRead);
             nTotal += static_cast<size_t>(nRead);
+        }
+        ofs.close();
+        if(ofs.fail() || nRead < 0 || rename(sPart.c_str(), sPath.c_str()) != 0)
+        {
+            remove(sPart.c_str());
+            LOG_WARN("web") << "upload of " << sName << " failed, cannot write to " << m_sFilesDir;
+            SendJson(pConn, 500, {{"error", "cannot write to " + m_sFilesDir}});
+            return 200;
         }
         LOG_INFO("web") << "uploaded " << sName << " (" << nTotal/1024 << " kB)";
         SendJson(pConn, 200, {{"ok", true}, {"bytes", nTotal}});

@@ -182,7 +182,9 @@ std::vector<float> pan::audio::LoadFileStereo48k(const std::string& sPath)
 {
     auto sName = sPath.substr(sPath.rfind('/')+1);
 
-    if(sPath.size() > 4 && sPath.substr(sPath.size()-4) == ".mp3")
+    std::string sExt = sPath.size() > 4 ? sPath.substr(sPath.size()-4) : "";
+    for(auto& c : sExt) { c = char(tolower(static_cast<unsigned char>(c))); }
+    if(sExt == ".mp3")
     {
         mp3dec_ex_t dec;
         if(mp3dec_ex_open(&dec, sPath.c_str(), MP3D_SEEK_TO_SAMPLE) != 0)

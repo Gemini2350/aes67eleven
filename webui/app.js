@@ -963,7 +963,9 @@ $("pl-upload").onchange = async e => {
     try {
         const r = await fetch("/api/files/" + encodeURIComponent(file.name),
                               {method: "PUT", body: file});
-        $("pl-upload-info").textContent = r.ok ? "uploaded " + file.name : "upload failed";
+        const answer = r.ok ? null : await r.json().catch(() => null);
+        $("pl-upload-info").textContent = r.ok ? "uploaded " + file.name
+            : "upload failed" + (answer && answer.error ? ": " + answer.error : "");
     } catch (err) {
         $("pl-upload-info").textContent = "upload failed";
     }
