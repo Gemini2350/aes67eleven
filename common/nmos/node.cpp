@@ -14,6 +14,7 @@
 #include "config.h"
 #include "connection.h"
 #include "dnssd.h"
+#include "driver_iface.h"
 #include "is12.h"
 #include "log.h"
 #include "ptp/ptpclient.h"
@@ -435,8 +436,15 @@ json NmosNode::BuildSource(size_t n) const
         //is-04 schema: undefined channel symbols are U01..U64 (two digits)
         char sSymbol[8];
         snprintf(sSymbol, sizeof(sSymbol), "U%02zu", nCh+1);
-        js["channels"].push_back({{"label", vMap[nCh] < 0 ? std::string("Unrouted") : "Ch " + std::to_string(vMap[nCh]+1)},
-                                  {"symbol", sSymbol}});
+        //past the device channels come the file players (left, right each)
+        const int nPlayer = vMap[nCh] - int(aes67vsc::kChannels);
+        std::string sChannel = vMap[nCh] < 0 ? std::string("Unrouted")
+            : nPlayer < 0 ? "Ch " + std::to_string(vMap[nCh]+1)
+            : nPlayer < int(aes67vsc::kAuxChannels)
+                ? "Player " + std::to_string(nPlayer/int(aes67vsc::kPlayerChannels) + 1) +
+                  (nPlayer % int(aes67vsc::kPlayerChannels) == 0 ? " L" : " R")
+            : "Ch " + std::to_string(aes67vsc::kChannels);
+        js["channels"].push_back({{"label", sChannel}, {"symbol", sSymbol}});
     }
     return Stamp(js);
 }

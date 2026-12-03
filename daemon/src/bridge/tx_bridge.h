@@ -15,7 +15,8 @@ namespace aes67vsc
 {
     /** One sender's pick of the capture device: an arbitrary channel map
     *   (stream channel i <- device channel map[i], or unrouted = silence)
-    *   out of "AES67 Out". The map can change while audio runs (IS-08). The
+    *   out of "AES67 Out". An index past the device channels takes a file
+    *   player's own output. The map can change while audio runs (IS-08). The
     *   capture drain pushes via the fanout, the sender's ptp-paced loop pulls
     *   through the audio::Source interface. Both sides tick on the
     *   ptp-disciplined device clock, but the drain delivers in chunks whose
@@ -35,7 +36,8 @@ namespace aes67vsc
             }
 
             //--- producer side (capture drain thread) ---
-            void Push(const float* pDeviceFrames, size_t nFrames)
+            /** pAuxFrames: the players' outputs, kAuxChannels per frame (may be null) **/
+            void Push(const float* pDeviceFrames, const float* pAuxFrames, size_t nFrames)
             {
                 const size_t nCount = m_nCount;
                 uint32_t aMap[kMaxStreamChannels];
@@ -72,10 +74,13 @@ namespace aes67vsc
                     for(size_t nFrame = 0; nFrame < nChunk; nFrame++)
                     {
                         const float* pSrc = pDeviceFrames + (nDone+nFrame)*kChannels;
+                        const float* pAux = pAuxFrames ? pAuxFrames + (nDone+nFrame)*kAuxChannels : nullptr;
                         float* pDst = m_vSlice.data() + nFrame*nCount;
                         for(size_t nCh = 0; nCh < nCount; nCh++)
                         {
-                            pDst[nCh] = aMap[nCh] < kChannels ? pSrc[aMap[nCh]] : 0.0f;
+                            const uint32_t nSrc = aMap[nCh];
+                            pDst[nCh] = nSrc < kChannels ? pSrc[nSrc]
+                                      : (nSrc < kBusChannels && pAux) ? pAux[nSrc - kChannels] : 0.0f;
                         }
                     }
                     m_nPushed += m_ring.PushFrames(m_vSlice.data(), nChunk);
@@ -125,7 +130,13 @@ namespace aes67vsc
             std::string Describe() const override
             {
                 std::string s = "AES67 Out ch";
-                for(auto nCh : Map()) { s += nCh < kChannels ? " " + std::to_string(nCh+1) : " -"; }
+                for(auto nCh : Map())
+                {
+                    s += nCh < kChannels ? " " + std::to_string(nCh+1)
+                       : nCh < kBusChannels ? " P" + std::to_string((nCh-kChannels)/kPlayerChannels + 1) +
+                                              ((nCh-kChannels) % kPlayerChannels == 0 ? "L" : "R")
+                       : " -";
+                }
                 return s;
             }
             size_t Channels() const override { return m_nCount; }
@@ -165,13 +176,13 @@ namespace aes67vsc
             {
                 for(size_t nCh = 0; nCh < m_nCount; nCh++)
                 {
-                    m_aMap[nCh].store(vMap[nCh] < kChannels ? vMap[nCh] : routing::kUnrouted,
+                    m_aMap[nCh].store(vMap[nCh] < kBusChannels ? vMap[nCh] : routing::kUnrouted,
                                       std::memory_order_relaxed);
                 }
             }
 
             const size_t m_nCount;
-            //stream ch i <- device ch map[i], routing::kUnrouted = silence
+            //stream ch i <- bus ch map[i] (device, then players), routing::kUnrouted = silence
             std::array<std::atomic<uint32_t>, kMaxStreamChannels> m_aMap{};
             SpscRing m_ring;
             std::vector<float> m_vSlice;    //io-proc scratch, no allocation in Push
@@ -227,10 +238,10 @@ namespace aes67vsc
             }
 
             //io proc: distribute the device frames to every tap
-            void Push(const float* pDeviceFrames, size_t nFrames)
+            void Push(const float* pDeviceFrames, const float* pAuxFrames, size_t nFrames)
             {
                 auto pTaps = std::atomic_load(&m_pTaps);
-                for(const auto& pTap : *pTaps) { pTap->Push(pDeviceFrames, nFrames); }
+                for(const auto& pTap : *pTaps) { pTap->Push(pDeviceFrames, pAuxFrames, nFrames); }
             }
 
         private:

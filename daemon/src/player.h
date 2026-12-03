@@ -11,8 +11,10 @@
 
 namespace aes67vsc
 {
-    /** one web-ui file player: a wav/mp3 decoded to stereo 48k, mixed onto a
-    *   device channel pair of the 64ch tx bus. Mix() runs on the capture
+    /** one web-ui file player: a wav/mp3 decoded to stereo 48k. It has an
+    *   output of its own (senders can take it directly, IS-08) and is mixed
+    *   onto a device channel pair of the 64ch tx bus unless that is switched
+    *   off (ch_left -1). Mix() runs on the capture
     *   drain thread; control calls come from the web thread - the mutex is
     *   uncontended outside of clicks, so the drain path stays cheap.
     **/
@@ -58,13 +60,14 @@ namespace aes67vsc
                 if(jsBody.contains("loop"))    { m_bLoop = jsBody["loop"].get<bool>(); }
                 if(jsBody.contains("autostart")) { m_bAutostart = jsBody["autostart"].get<bool>(); }
                 if(jsBody.contains("gain_db")) { m_dGainDb = jsBody["gain_db"].get<double>(); }
+                //-1 = not mixed onto the device channels
                 if(jsBody.contains("ch_left"))
                 {
-                    m_nChLeft = std::clamp(jsBody["ch_left"].get<int>(), 0, int(kChannels)-1);
+                    m_nChLeft = std::clamp(jsBody["ch_left"].get<int>(), -1, int(kChannels)-1);
                 }
                 if(jsBody.contains("ch_right"))
                 {
-                    m_nChRight = std::clamp(jsBody["ch_right"].get<int>(), 0, int(kChannels)-1);
+                    m_nChRight = std::clamp(jsBody["ch_right"].get<int>(), -1, int(kChannels)-1);
                 }
             }
 
@@ -92,11 +95,14 @@ namespace aes67vsc
                         {"gain_db", m_dGainDb}, {"ch_left", m_nChLeft}, {"ch_right", m_nChRight}};
             }
 
-            /** mix into interleaved 64ch frames (capture drain thread) **/
-            void Mix(float* pFrames, size_t nFrames)
+            /** capture drain thread: mix into the interleaved 64ch frames and
+            *   write this player's own output (pOwn: left at [0], right at
+            *   [1], nOwnStride floats per frame, pre-zeroed) **/
+            void Mix(float* pFrames, float* pOwn, size_t nOwnStride, size_t nFrames)
             {
                 std::lock_guard<std::mutex> lg(m_mutex);
                 if(!m_bPlaying || !m_pSamples) { return; }
+                const bool bBus = m_nChLeft >= 0 && m_nChRight >= 0;
                 const auto& vSamples = *m_pSamples;
                 size_t nTotal = vSamples.size()/2;
                 auto fGain = static_cast<float>(std::pow(10.0, m_dGainDb/20.0));
@@ -110,11 +116,13 @@ namespace aes67vsc
                     }
                     float fLeft = vSamples[m_nPos*2] * fGain;
                     float fRight = vSamples[m_nPos*2+1] * fGain;
-                    if(bMono)
+                    pOwn[i*nOwnStride] = fLeft;
+                    pOwn[i*nOwnStride + 1] = fRight;
+                    if(bBus && bMono)
                     {
                         pFrames[i*kChannels + m_nChLeft] += 0.5f*(fLeft + fRight);
                     }
-                    else
+                    else if(bBus)
                     {
                         pFrames[i*kChannels + m_nChLeft] += fLeft;
                         pFrames[i*kChannels + m_nChRight] += fRight;

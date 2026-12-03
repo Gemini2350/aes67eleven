@@ -100,15 +100,20 @@ function applyMeters(m) {
     updateTileMeters(m);
 }
 
+const playerChannelName = ch => `Player ${Math.floor((ch - 64) / 2) + 1} ${(ch - 64) % 2 ? "right" : "left"}`;
+
 function updateStreamBank(el, stream, vals64) {
     if (!el) return;
     const map = stream.channel_map || [];
     const fp = JSON.stringify(map);
     if (el.dataset.fp !== fp) {
         el.dataset.fp = fp;
-        //null = this stream channel is not routed (possible through IS-08)
+        //null = this stream channel is not routed, 64..71 = a file player
+        //directly (both possible through IS-08)
         el.innerHTML = map.map(ch => ch == null
             ? `<div class="bar" title="Not routed"><i></i><b>–</b></div>`
+            : ch >= 64
+            ? `<div class="bar" title="${playerChannelName(ch)}"><i></i><b>P${Math.floor((ch - 64) / 2) + 1}${(ch - 64) % 2 ? "R" : "L"}</b></div>`
             : `<div class="bar" title="Device channel ${ch + 1}"><i></i><b>${ch + 1}</b></div>`).join("")
             || `<span class="sub">no channels</span>`;
     }
@@ -852,11 +857,12 @@ function loadPlayerFiles() {
 /* a patch from before the pair selector (or set through the api) that is not
    one of the fixed pairs stays visible as an extra entry until it is changed */
 function syncPair(el, left, right) {
+    const off = left < 0 || right < 0;
     const isPair = left % 2 === 0 && right === left + 1;
     const custom = el.querySelector("option[data-custom]");
-    if (isPair) {
+    if (off || isPair) {
         if (custom) custom.remove();
-        el.value = String(left);
+        el.value = off ? "-1" : String(left);
         return;
     }
     const label = (left + 1) + " / " + (right + 1);
@@ -875,7 +881,7 @@ function renderPlayers() {
     if (!host.dataset.built) {
         host.dataset.built = "1";
         //stereo pairs 1+2, 3+4 ... - the value is the left channel (0-based)
-        const pairOpts = Array.from({length: 32}, (_, i) =>
+        const pairOpts = `<option value="-1">Off</option>` + Array.from({length: 32}, (_, i) =>
             `<option value="${i * 2}">${i * 2 + 1} + ${i * 2 + 2}</option>`).join("");
         host.innerHTML = decks.map((d, n) => `
             <div class="card wide pl-deck" id="pl-${n}">
@@ -887,7 +893,7 @@ function renderPlayers() {
                     <label class="inline"><input type="checkbox" class="pl-loop"> Loop</label>
                     <label class="inline" title="Load and play this file automatically when the service starts"><input type="checkbox" class="pl-auto"> Auto-play</label>
                     <label class="inline">Gain <input class="pl-gain" size="4"> dB</label>
-                    <label class="inline" title="Device channel pair the player mixes onto (left + right)">Channels <select class="pl-pair">${pairOpts}</select></label>
+                    <label class="inline" title="Device channel pair the player mixes onto (left + right). Off: the player only reaches senders it is routed to through IS-08.">Channels <select class="pl-pair">${pairOpts}</select></label>
                 </div>
                 <div class="pl-progress"><div class="pl-fill"></div></div>
                 <div class="sub pl-time">–</div>
@@ -915,7 +921,8 @@ function renderPlayers() {
             card.querySelector(".pl-pair").onchange = e => {
                 const left = parseInt(e.target.value, 10);
                 if (isNaN(left)) return;
-                api("/api/action/player-set", "POST", {player: n, ch_left: left, ch_right: left + 1});
+                api("/api/action/player-set", "POST",
+                    {player: n, ch_left: left, ch_right: left < 0 ? -1 : left + 1});
             };
             card.querySelector(".pl-progress").onclick = e => {
                 const d = deckStatus();
@@ -971,7 +978,7 @@ const STREAM_KINDS = [
     {type: "receiver", key: "receivers", host: "st-rx", tag: "RX", bank: "in64", page: "receiver"}
 ];
 const streamCfg = (kind, index) => (((status.config || {})[kind.key]) || [])[index] || {};
-const isContiguous = map => map.length > 0 && map.every((ch, i) => ch === map[0] + i);
+const isContiguous = map => map.length > 0 && map.every((ch, i) => ch != null && ch < 64 && ch === map[0] + i);
 const blockMap = (start, channels) => Array.from({length: channels}, (_, i) => start + i);
 
 /* lowest start channel where a block of n channels is unused by streams of the same kind */
@@ -1058,8 +1065,9 @@ function wireTiles(kind, host) {
     host.querySelectorAll("[data-tile]").forEach(tile => {
         const index = +tile.dataset.tile;
         const map = () => current(index).channel_map || [0];
+        const start = () => { const first = map()[0]; return first != null && first < 64 ? first : 0; };
         tile.querySelector(".t-label").onchange = e => setStreamLabel(kind, current(index), e.target.value.trim());
-        tile.querySelector(".t-ch").onchange = e => remap(index, map()[0], +e.target.value);
+        tile.querySelector(".t-ch").onchange = e => remap(index, start(), +e.target.value);
         tile.querySelector(".t-start").onchange = e => remap(index, (parseInt(e.target.value, 10) || 1) - 1, map().length);
         tile.querySelector(".t-details").onclick = () => {
             if (kind.type === "sender") { selTx = index; } else { selRx = index; }
@@ -1100,7 +1108,7 @@ function updateTile(kind, tile, s) {
     const setIfIdle = (el, value) => { if (document.activeElement !== el && el.value != value) el.value = value; };
     setIfIdle(tile.querySelector(".t-label"), cfg.label || "");
     setIfIdle(tile.querySelector(".t-ch"), map.length || 1);
-    setIfIdle(tile.querySelector(".t-start"), (map[0] ?? 0) + 1);
+    setIfIdle(tile.querySelector(".t-start"), (map[0] != null && map[0] < 64 ? map[0] : 0) + 1);
     //a receiver channel can land on several device channels (IS-08)
     const fanned = (s.channel_routes || []).some(r => r.length > 1);
     tile.querySelector(".t-range").textContent = !map.length ? "" :

@@ -164,21 +164,28 @@ tiles in the web UI; a change on either side shows on the other.
 |---|---|---|---|
 | Input | `playout` | 64: what apps play to the device (and the players) | |
 | Input | `rx-…`, one per receiver | the receiver's channels; `parent` is the receiver | |
+| Input | `player-1` … `player-4` | 2 each: left and right of a file player | |
 | Output | `record` | 64: what apps record from the device | the receivers, or unrouted |
-| Output | `tx-…`, one per sender | the sender's channels; `sourceid` is its source | `playout`, or unrouted |
+| Output | `tx-…`, one per sender | the sender's channels; `sourceid` is its source | `playout`, a player, or unrouted |
 
 - Stream ids derive from the stream's persistent `uid`, so they stay the same
   while the stream exists. A sender that plays a built-in test signal instead of
   the device has no output.
+- A player reaches a sender in two ways: mixed onto a device channel pair (the
+  "Channels" selector on the player page, it adds to what apps play there), or
+  routed to a sender directly through IS-08. Set "Channels" to "Off" to use
+  only the direct route.
 - Every input can be reordered freely (`reordering: true`, `block_size: 1`). One
   receiver channel can feed several record channels; an unrouted channel is silence.
 - Activations: immediate, scheduled relative and scheduled absolute (TAI). An
   output with a pending activation answers `423` to further requests. A map is
   applied while the streams keep running; senders and receivers are not restarted.
 - An activation gives the device a new IS-04 version, and the source of every
-  changed sender output too. Its channel labels follow the map (`Ch 3`, `Unrouted`).
+  changed sender output too. Its channel labels follow the map (`Ch 3`,
+  `Player 1 L`, `Unrouted`).
 - The map is stored per stream as `channel_map` in the config. A sender entry is
-  a device channel or `null`. A receiver entry is a device channel, `null`, or a
+  a device channel (0 to 63), a player channel (64 to 71: player 1 left, right,
+  player 2 left …) or `null`. A receiver entry is a device channel, `null`, or a
   list of device channels. Maps set in the web UI may overlap: the later
   receiver is heard while it delivers audio, and IS-08 reports it as the owner.
   An IS-08 activation on `record` rewrites the receiver maps without overlap.

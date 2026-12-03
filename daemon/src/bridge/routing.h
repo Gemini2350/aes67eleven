@@ -10,7 +10,8 @@
 /** How the "channel_map" of a stream entry in the config reads. One place for
 *   the web ui actions, the taps and the IS-08 channel mapping api.
 *
-*   sender:   stream channel i <- device channel map[i]; null = unrouted (silence)
+*   sender:   stream channel i <- device channel map[i]; null = unrouted (silence);
+*             64..71 = a file player directly (player 1 left, right, player 2 ...)
 *   receiver: stream channel i -> device channel map[i]; null = not routed,
 *             an array = the channel lands on several device channels
 *
@@ -40,13 +41,18 @@ namespace aes67vsc::routing
         return nCh < 0 ? kUnrouted : uint32_t(std::min<long long>(nCh, kChannels-1));
     }
 
-    /** sender: one device channel (or kUnrouted) per stream channel **/
+    /** sender: one bus channel (device or player, or kUnrouted) per stream channel **/
     inline std::vector<uint32_t> SenderMap(const json& jsEntry, size_t nIndex)
     {
         std::vector<uint32_t> vMap;
         if(HasMap(jsEntry))
         {
-            for(const auto& jsCh : jsEntry["channel_map"]) { vMap.push_back(DeviceChannel(jsCh)); }
+            for(const auto& jsCh : jsEntry["channel_map"])
+            {
+                const bool bPlayer = jsCh.is_number() && jsCh.get<long long>() >= kChannels &&
+                                     jsCh.get<long long>() < kBusChannels;
+                vMap.push_back(bPlayer ? uint32_t(jsCh.get<long long>()) : DeviceChannel(jsCh));
+            }
         }
         else
         {
@@ -146,6 +152,18 @@ namespace aes67vsc::routing
             if(nCh == kUnrouted) { js.push_back(nullptr); } else { js.push_back(nCh); }
         }
         return js;
+    }
+
+    /** short name of a bus channel, for labels: "Ch 3", "Player 1 L" **/
+    inline std::string BusChannelLabel(uint32_t nCh)
+    {
+        if(nCh < kChannels) { return "Ch " + std::to_string(nCh + 1); }
+        if(nCh < kBusChannels)
+        {
+            return "Player " + std::to_string((nCh - kChannels) / kPlayerChannels + 1) +
+                   ((nCh - kChannels) % kPlayerChannels == 0 ? " L" : " R");
+        }
+        return "Unrouted";
     }
 
     /** IS-08 input/output id of a stream: derived from the persistent uid, so

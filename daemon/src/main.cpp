@@ -301,7 +301,7 @@ int main(int argc, char** argv)
     mkdir(sFilesDir.c_str(), 0755);
 
     //---- file players (web ui "player" page, mixed onto the 64ch tx bus) ----
-    std::array<PlayerDeck, 4> playerDecks;
+    std::array<PlayerDeck, kPlayers> playerDecks;
     {
         auto jsPlayers = StreamArray("players");
         for(size_t n = 0; n < playerDecks.size() && n < jsPlayers.size(); n++)
@@ -505,6 +505,16 @@ int main(int argc, char** argv)
             Config::Get().GetValue<double>("gateway.buffer_ms", 30.0) * 48.0 : 0.0;
         double dBudget = dPrime;
         std::vector<float> vPlayerMix;
+        //the players' own outputs next to the device frames (see kAuxChannels)
+        std::vector<float> vPlayerOwn;
+        auto MixPlayers = [&](float* pFrames, size_t nFrames)
+        {
+            vPlayerOwn.assign(nFrames * kAuxChannels, 0.0f);
+            for(size_t n = 0; n < playerDecks.size(); n++)
+            {
+                playerDecks[n].Mix(pFrames, vPlayerOwn.data() + n*kPlayerChannels, kAuxChannels, nFrames);
+            }
+        };
         compat::SetRealtimeThread(kGatewayEngine ? 8'000'000 : 2'000'000);
         uint64_t nNextNs = compat::HostNs();
         //macos tap state
@@ -633,8 +643,8 @@ int main(int argc, char** argv)
             if(nFrames > 0)
             {
                 dBudget = std::clamp(dBudget - double(nFrames), -4096.0, 4096.0);
-                for(auto& deck : playerDecks) { deck.Mix(pFrames, nFrames); }
-                txFanout.Push(pFrames, nFrames);
+                MixPlayers(pFrames, nFrames);
+                txFanout.Push(pFrames, vPlayerOwn.data(), nFrames);
                 outMeters.Feed(pFrames, nFrames);
                 //channels no sender picks up were not fetched - the driver
                 //measured them
@@ -645,8 +655,8 @@ int main(int argc, char** argv)
                 dBudget = std::min(dBudget, dPrime + 9600.0);
                 auto nMix = static_cast<size_t>(std::min(dBudget, 4096.0));
                 vPlayerMix.assign(nMix * kChannels, 0.0f);
-                for(auto& deck : playerDecks) { deck.Mix(vPlayerMix.data(), nMix); }
-                txFanout.Push(vPlayerMix.data(), nMix);
+                MixPlayers(vPlayerMix.data(), nMix);
+                txFanout.Push(vPlayerMix.data(), vPlayerOwn.data(), nMix);
                 outMeters.Feed(vPlayerMix.data(), nMix);
                 if(kGatewayEngine)
                 {
@@ -707,6 +717,7 @@ int main(int argc, char** argv)
     //         sender that streams the device. senders take channels from the
     //         playout, the record side takes channels from the receivers.
     auto DeviceSender = [](const json& jsSender) { return jsSender.value("source", "device") == "device"; };
+    auto PlayerId = [](size_t n) { return "player-" + std::to_string(n + 1); };
     callbacks.mapping.getIo = [&]() -> json
     {
         auto jsSenders = StreamArray("senders");
@@ -745,6 +756,28 @@ int main(int argc, char** argv)
             jsPlayout["channels"] = Channels(kChannels);
             jsPlayout["caps"] = jsFree;
         }
+        //the file players: senders can take them directly, next to (or
+        //instead of) their mix onto the device channels
+        json jsToSenders = json::array({kPlayoutId});
+        for(size_t n = 0; n < playerDecks.size(); n++)
+        {
+            auto sFile = playerDecks[n].Status().value("file", "");
+            json& jsPlayer = jsInputs[PlayerId(n)];
+            jsPlayer["properties"] = Properties("Player " + std::to_string(n + 1),
+                                                sFile.empty() ? "File player, no file loaded" : "File player: " + sFile);
+            jsPlayer["parent"]["id"] = nullptr;
+            jsPlayer["parent"]["type"] = nullptr;
+            jsPlayer["channels"] = json::array();
+            for(const char* sSide : {"L", "R"})
+            {
+                json jsChannel;
+                jsChannel["label"] = sSide;
+                jsPlayer["channels"].push_back(jsChannel);
+            }
+            jsPlayer["caps"] = jsFree;
+            jsToSenders.push_back(PlayerId(n));
+        }
+        jsToSenders.push_back(nullptr);         //channels may stay unrouted
         json jsFromReceivers = json::array();
         for(size_t n = 0; n < jsReceivers.size() && n < node.ReceiverCount(); n++)
         {
@@ -778,7 +811,7 @@ int main(int argc, char** argv)
                                                 "Channels streamed by sender " + std::to_string(n + 1));
             jsOutput["source_id"] = node.SourceId(n);
             jsOutput["channels"] = Channels(routing::SenderMap(jsSenders[n], n).size());
-            jsOutput["caps"]["routable_inputs"] = json::array({kPlayoutId, nullptr});
+            jsOutput["caps"]["routable_inputs"] = jsToSenders;
         }
         json jsIo;
         jsIo["inputs"] = jsInputs;
@@ -814,8 +847,12 @@ int main(int argc, char** argv)
             json& jsOutput = jsMap[routing::StreamId("tx-", jsSenders[n], n)];
             for(size_t nCh = 0; nCh < vMap.size(); nCh++)
             {
-                jsOutput[std::to_string(nCh)] = vMap[nCh] < kChannels ? Entry(kPlayoutId, vMap[nCh])
-                                                                     : Entry(nullptr, nullptr);
+                const uint32_t nSrc = vMap[nCh];
+                jsOutput[std::to_string(nCh)] =
+                    nSrc < kChannels ? Entry(kPlayoutId, nSrc)
+                    : nSrc < kBusChannels ? Entry(PlayerId((nSrc - kChannels) / kPlayerChannels),
+                                                  (nSrc - kChannels) % kPlayerChannels)
+                    : Entry(nullptr, nullptr);
             }
         }
         return jsMap;
@@ -877,12 +914,22 @@ int main(int argc, char** argv)
                     auto nCh = size_t(std::stoul(sChannel));
                     if(nCh >= it->second.size()) { return "output '" + sOutput + "' has no channel " + sChannel; }
                     if(jsEntry["input"].is_null()) { it->second[nCh] = routing::kUnrouted; continue; }
+                    auto sInput = jsEntry["input"].get<std::string>();
                     auto nIndex = jsEntry["channel_index"].get<size_t>();
-                    if(jsEntry["input"] != kPlayoutId || nIndex >= kChannels)
+                    uint32_t nSrc = routing::kUnrouted;
+                    if(sInput == kPlayoutId && nIndex < kChannels) { nSrc = uint32_t(nIndex); }
+                    for(size_t nPlayer = 0; nPlayer < playerDecks.size(); nPlayer++)
                     {
-                        return "only the playout can feed output '" + sOutput + "'";
+                        if(sInput == PlayerId(nPlayer) && nIndex < kPlayerChannels)
+                        {
+                            nSrc = uint32_t(kChannels + nPlayer*kPlayerChannels + nIndex);
+                        }
                     }
-                    it->second[nCh] = uint32_t(nIndex);
+                    if(nSrc == routing::kUnrouted)
+                    {
+                        return "input '" + sInput + "' cannot feed output '" + sOutput + "'";
+                    }
+                    it->second[nCh] = nSrc;
                 }
             }
 

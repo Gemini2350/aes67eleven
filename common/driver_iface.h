@@ -21,6 +21,14 @@ namespace aes67vsc
     constexpr uint32_t kMaxStreamChannels = 8;
     constexpr uint32_t kMaxStreams = 64;    //up to 64 mono streams onto the matrix
 
+    //daemon side: what a sender channel can pick up. the device channels come
+    //first, then the file players' own outputs (left, right per player) - a
+    //sender map index of kChannels + 2*player + side takes a player directly
+    constexpr uint32_t kPlayers = 4;
+    constexpr uint32_t kPlayerChannels = 2;
+    constexpr uint32_t kAuxChannels = kPlayers * kPlayerChannels;
+    constexpr uint32_t kBusChannels = kChannels + kAuxChannels;
+
     //both devices share one clock domain - they are rate-locked to the same
     //ptp discipline, so aggregates must not resample between them
     constexpr uint32_t kClockDomain = 0x50545043;   //'PTPC'
