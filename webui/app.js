@@ -780,7 +780,20 @@ $("set-save").onclick = async () => {
     if (needsRestart) {
         $("set-save-info").textContent = "restarting service…";
         await api("/api/action/daemon-restart", "POST", {}).catch(() => {});
-        setTimeout(() => location.reload(), 4000);
+        //the service goes down and comes back as a new process: reload when
+        //it answers again (or after 30 s, whatever happened)
+        const started = Date.now();
+        let wentDown = false;
+        const waitForService = () => {
+            const again = () => setTimeout(waitForService, 500);
+            if (Date.now() - started > 30000) { location.reload(); return; }
+            fetch("/api/status", {cache: "no-store"}).then(r => {
+                if (!r.ok) throw 0;
+                //still the old instance while it winds down (a few seconds)
+                if (wentDown || Date.now() - started > 10000) location.reload(); else again();
+            }).catch(() => { wentDown = true; again(); });
+        };
+        setTimeout(waitForService, 1000);
     } else {
         $("set-save-info").textContent = "applied";
         setTimeout(() => { $("set-save-info").textContent = ""; }, 3000);

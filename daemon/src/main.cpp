@@ -1174,8 +1174,7 @@ int main(int argc, char** argv)
         }
         if(sAction == "daemon-restart")
         {
-            //reply first, then wind down and exec ourselves (pid survives, so
-            //launchd keeps tracking us and the tcc grant stays untouched)
+            //reply first, then wind down and start again (see the end of main)
             std::thread([]()
             {
                 std::this_thread::sleep_for(std::chrono::milliseconds(500));
@@ -1822,6 +1821,15 @@ int main(int argc, char** argv)
     if(g_bRestart && g_argv)
     {
         LOG_INFO("main") << "restarting";
+#ifdef __APPLE__
+        //under launchd leave with a failure code and let KeepAlive start a
+        //fresh process: after an exec the pid stays, and macos then never
+        //places the menu bar item again (frame 0x0, no icon)
+        if(const char* sService = getenv("XPC_SERVICE_NAME"); sService && strcmp(sService, "com.aes67vsc.daemon") == 0)
+        {
+            return 75;
+        }
+#endif
         execv(g_argv[0], g_argv);
     }
     return 0;
