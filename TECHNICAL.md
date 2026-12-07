@@ -99,6 +99,10 @@ free channel mapping:
   onto leg 2 (`multicast_secondary`), receivers merge seamlessly (`a=group:DUP`),
   and the PTP analyzer compares amber/blue via **meta BMCA** (PTP page of the web
   UI). Interface changes apply at runtime.
+- **Address changes**: a stream's sockets belong to the address its interface
+  had when the stream started. When a stream interface shows a new address (new
+  network, DHCP change, dock plugged back in), the daemon reopens all senders
+  and lets connected receivers join their groups again, within about a second.
 
 ## Monitor mode (listen to received audio locally)
 

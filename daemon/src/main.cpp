@@ -700,20 +700,30 @@ int main(int argc, char** argv)
     //---- nmos ----
     nmos::NmosNode node(ptpClient, vSenders, vReceivers);
     nmos::NmosNode::Callbacks callbacks;
+    //what each receiver is connected to, to join again when the interface
+    //address changes (index as vReceivers, guarded by topologyMutex)
+    std::vector<std::optional<rtp::SdpSession>> vRxSessions;
+    auto StartReceiver = [&](size_t n, const rtp::SdpSession& session)
+    {
+        vReceivers[n]->Configure(session, Interfaces(),
+                                 Config::Get().GetValue<int>("receiver.playout_delay_ms", 20),
+                                 [](){ return Config::Get().GetValue<double>("receiver.gain_db", 0.0); });
+    };
     callbacks.onReceiver = [&](size_t n, bool bEnable, const std::optional<rtp::SdpSession>& session)
     {
         std::lock_guard<std::mutex> lg(topologyMutex);
         if(n >= vReceivers.size()) { return; }
+        if(vRxSessions.size() < vReceivers.size()) { vRxSessions.resize(vReceivers.size()); }
         if(bEnable && session)
         {
             vRxTaps[n]->SetExpectAudio(true);
-            vReceivers[n]->Configure(*session, Interfaces(),
-                                     Config::Get().GetValue<int>("receiver.playout_delay_ms", 20),
-                                     [](){ return Config::Get().GetValue<double>("receiver.gain_db", 0.0); });
+            vRxSessions[n] = *session;
+            StartReceiver(n, *session);
         }
         else
         {
             vRxTaps[n]->SetExpectAudio(false);
+            vRxSessions[n].reset();
             vReceivers[n]->Stop();
         }
     };
@@ -1010,6 +1020,7 @@ int main(int argc, char** argv)
             for(auto& pTap : vRxTaps) { pTap->Shutdown(); }
             for(auto& pReceiver : vReceivers) { pReceiver->Stop(); }
             BuildStreams();
+            vRxSessions.clear();    //the node activates what is still connected
         }
         bNmosUp = false;
         if(Config::Get().GetValue<bool>("nmos.enabled", true))
@@ -1586,7 +1597,8 @@ int main(int argc, char** argv)
                   if(bNetworkChanged)
                   {
                       //new interface set: restart ptp (amber+blue monitoring) and
-                      //every running sender; receivers re-join on the next patch
+                      //every running sender; receivers re-join when their
+                      //interface shows a new address, or on the next patch
                       ptpClient.Run(Interfaces(), Config::Get().GetValue<int>("ptp.domain", 0));
                       for(size_t n = 0; n < vSenders.size(); n++) { setRestart.insert(n); }
                   }
@@ -1640,6 +1652,42 @@ int main(int argc, char** argv)
                     }
                     vLastIps = vIps;
                 }
+            }
+        }
+
+        //a stream's sockets belong to the address its interface had when the
+        //stream started: a sender goes on sending from the old source address,
+        //a receiver has lost its group when the interface went away. open them
+        //again as soon as an interface shows an address it did not have before
+        //(new network, dhcp change, dock plugged back in)
+        {
+            static std::map<std::string, std::string> mapLastIp;
+            std::string sChanged;
+            for(const auto& sInterface : Interfaces())
+            {
+                auto sIp = compat::InterfaceIp(sInterface);
+                auto itLast = mapLastIp.find(sInterface);
+                if(itLast != mapLastIp.end() && !sIp.empty() && sIp != itLast->second)
+                {
+                    sChanged += (sChanged.empty() ? "" : ", ") + sInterface + " " + sIp;
+                }
+                mapLastIp[sInterface] = sIp;
+            }
+            if(!sChanged.empty())
+            {
+                LOG_INFO("main") << "interface address changed (" << sChanged << ") - reopening the streams";
+                {
+                    std::lock_guard<std::mutex> lg(topologyMutex);
+                    for(size_t n = 0; n < vSenders.size(); n++)
+                    {
+                        ApplySender(n, *vSenders[n], vTxTaps[n].get(), sFilesDir);
+                    }
+                    for(size_t n = 0; n < vReceivers.size() && n < vRxSessions.size(); n++)
+                    {
+                        if(vRxSessions[n]) { StartReceiver(n, *vRxSessions[n]); }
+                    }
+                }
+                node.BumpVersion();
             }
         }
 
