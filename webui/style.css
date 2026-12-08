@@ -334,6 +334,22 @@ canvas { width: 100%; }
 .fmt-chip { display: inline-block; margin-left: 8px; padding: 1px 8px; border-radius: 6px; font-size: 12px;
             background: var(--panel2); color: var(--dim); font-variant-numeric: tabular-nums; white-space: nowrap; }
 
+/* nmos tags (IS-13): chips on the tiles, an editor on the detail pages */
+.t-tags { display: flex; flex-wrap: wrap; gap: 4px; }
+.t-tags:empty { display: none; }
+.chip { padding: 1px 8px; border-radius: 6px; font-size: 12px; background: var(--panel2); color: var(--dim);
+        max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.chip b { color: var(--text); font-weight: 600; }
+.tags-ed { max-width: 620px; }
+.tg-row { display: flex; align-items: center; gap: 8px; margin-top: 6px; }
+.tg-row input { min-width: 0; }
+.tg-row .tg-name { flex: 2; font-weight: 600; }
+.tg-row .tg-values { flex: 3; }
+.tg-row .btn { flex: none; min-width: 3.4em; }
+.tg-row.tg-new .tg-name { font-weight: 400; }
+.tg-info:empty { display: none; }
+.tg-info.bad { color: var(--bad); }
+
 /* hover hints: a small "i" badge instead of permanent explanatory text */
 .hint { display: inline-flex; align-items: center; justify-content: center; width: 15px; height: 15px;
         border-radius: 50%; border: 1px solid var(--off); color: var(--dim); font: 700 10px/1 Georgia, serif;

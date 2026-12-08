@@ -89,6 +89,11 @@ free channel mapping:
   block shows as "custom map"). Labels edit in place (via IS-13), a
   "Details" view offers transport settings, SDP, the NMOS sender browser and
   manual SDP connect. (The API still accepts arbitrary `channel_map`s.)
+- **Tags** (IS-13) show on the tiles and edit on the "Details" view of a sender
+  or receiver and, for node and device together, under "Setup & PTP". A tag is
+  a name with comma separated values; changes apply right away, reach the
+  registry and do not interrupt the stream. Tags set by a controller appear
+  here as well. Source and flow tags are only reachable through IS-13.
 - The daemon runs as **"AES67eleven.app"** (`/Applications`) with a **menu bar
   icon**: status line (PTP/TX/RX), "Open web UI", "Quit" (clean stop; launchd only
   restarts after crashes, not after a deliberate quit). Double-clicking in Finder

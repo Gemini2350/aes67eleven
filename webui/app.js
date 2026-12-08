@@ -142,6 +142,7 @@ function render() {
     renderMatrixPage();
     renderPlayers();
     renderStreams();
+    renderTags();
 
     /* dashboard */
     pill($("d-ptp-state"), ptp.synced ? "Locked" : (ptp.masters && ptp.masters.length ? "Syncing…" : "No master"),
@@ -235,7 +236,7 @@ function render() {
     const cfg = status.config;
     if (cfg && Date.now() - cfgTouchedAt > 1500) {
         config = cfg;
-        const sync = (el, v) => { if (document.activeElement !== el && el.value != v) el.value = v; };
+        const sync = (el, v) => { v = v ?? ""; if (document.activeElement !== el && el.value != v) el.value = v; };
         const txc = txCfgOf(cfg);
         sync($("tx-mc1"), txc.multicast_primary);
         sync($("tx-mc2"), txc.multicast_secondary);
@@ -987,6 +988,128 @@ $("pl-upload").onchange = async e => {
 };
 
 
+/* ---------- nmos tags (IS-13) ----------
+   every nmos resource owns its tags. the editors patch through the annotation
+   api: it merges per tag name (null removes one), persists the result and
+   updates the registry - without touching the stream */
+const annotationBase = () =>
+    `http://${location.hostname}:${(status.nmos || {}).port || 8081}/x-nmos/annotation/v1.0/node`;
+const userTags = tags => (tags && typeof tags === "object" && !Array.isArray(tags)) ? tags : {};
+const tagValues = values => Array.isArray(values) ? values.map(String) : [];
+const parseTagValues = text => text.split(",").map(v => v.trim()).filter(Boolean);
+
+/* the unit as a whole: node and device get the same tags, like the label */
+let deviceIdCache = null;
+async function deviceTagPaths() {
+    if (!deviceIdCache) {
+        const list = await fetch(annotationBase() + "/devices").then(r => r.json());
+        deviceIdCache = String(list[0] || "").replace(/\/$/, "");
+    }
+    return ["self", "devices/" + deviceIdCache];
+}
+
+async function patchTags(paths, tags) {
+    for (const path of await paths()) {
+        const r = await fetch(`${annotationBase()}/${path}`, {
+            method: "PATCH", headers: {"Content-Type": "application/json"},
+            body: JSON.stringify({tags})
+        });
+        if (!r.ok) {
+            const answer = await r.json().catch(() => null);
+            throw new Error((answer && answer.error) || `rejected (${r.status})`);
+        }
+    }
+}
+
+/* key: which resource the editor shows, paths: () => annotation paths to patch */
+function renderTagEditor(host, key, tags, paths) {
+    if (!host) return;
+    tags = userTags(tags);
+    const fp = key + JSON.stringify(tags);
+    if (host.dataset.fp === fp) return;
+    //never rebuild under the cursor (a controller may change tags meanwhile)
+    if (host.dataset.fp && host.contains(document.activeElement)) return;
+    host.dataset.fp = fp;
+
+    host.innerHTML = Object.keys(tags).map(name => {
+        const values = tagValues(tags[name]);
+        //a comma inside a value cannot be written as a comma separated list
+        const fixed = values.some(v => v.includes(","));
+        return `<div class="tg-row" data-name="${esc(name)}">
+            <input class="tg-name" value="${esc(name)}" spellcheck="false" title="Tag name">
+            <input class="tg-values" value="${esc(values.join(", "))}" spellcheck="false" ${fixed
+                ? `readonly title="A value contains a comma - change it through IS-13"`
+                : `title="Values, comma separated"`}>
+            <button class="btn sm tg-del" title="Remove this tag">✕</button>
+        </div>`;
+    }).join("") + `
+        <div class="tg-row tg-new">
+            <input class="tg-name" placeholder="New tag" spellcheck="false">
+            <input class="tg-values" placeholder="Values, comma separated" spellcheck="false">
+            <button class="btn sm tg-add">Add</button>
+        </div>
+        <div class="sub tg-info"></div>`;
+
+    const info = host.querySelector(".tg-info");
+    const say = text => { info.textContent = text; info.classList.toggle("bad", !!text); };
+    let busy = false;
+    const commit = async (patch, focusNew) => {
+        if (busy) return false;
+        busy = true;
+        say("");
+        try {
+            await patchTags(paths, patch);
+        } catch (e) {
+            busy = false;
+            say(e instanceof TypeError ? "NMOS annotation API not reachable" : e.message);
+            return false;
+        }
+        //show the stored result right away instead of waiting for the next status push
+        if (host.contains(document.activeElement)) document.activeElement.blur();
+        host.dataset.fp = "";
+        status = await api("/api/status").catch(() => status);
+        render();
+        if (focusNew) host.querySelector(".tg-new .tg-name").focus();
+        return true;
+    };
+
+    host.querySelectorAll(".tg-row[data-name]").forEach(row => {
+        const name = row.dataset.name;
+        const nameEl = row.querySelector(".tg-name");
+        const valuesEl = row.querySelector(".tg-values");
+        const valuesBefore = valuesEl.value;
+        nameEl.onchange = async () => {
+            const renamed = nameEl.value.trim();
+            if (!renamed || renamed === name) { nameEl.value = name; return; }
+            if (renamed in tags) { nameEl.value = name; say(`tag ${renamed} exists already`); return; }
+            if (!await commit({[name]: null, [renamed]: tagValues(tags[name])})) nameEl.value = name;
+        };
+        valuesEl.onchange = async () => {
+            if (valuesEl.readOnly) return;
+            if (!await commit({[name]: parseTagValues(valuesEl.value)})) valuesEl.value = valuesBefore;
+        };
+        row.querySelector(".tg-del").onclick = () => commit({[name]: null});
+    });
+
+    const newRow = host.querySelector(".tg-new");
+    const newName = newRow.querySelector(".tg-name");
+    const add = () => {
+        const name = newName.value.trim();
+        if (!name) { newName.focus(); return; }
+        if (name in tags) { say(`tag ${name} exists already`); return; }
+        commit({[name]: parseTagValues(newRow.querySelector(".tg-values").value)}, true);
+    };
+    newRow.querySelector(".tg-add").onclick = add;
+    newRow.querySelectorAll("input").forEach(el => { el.onkeydown = e => { if (e.key === "Enter") add(); }; });
+}
+
+function renderTags() {
+    const tx = selTxStatus(), rx = selRxStatus();
+    if (tx.id) renderTagEditor($("tx-tags"), "senders/" + tx.id, streamCfg(STREAM_KINDS[0], selTx).tags, () => ["senders/" + tx.id]);
+    if (rx.id) renderTagEditor($("rx-tags"), "receivers/" + rx.id, streamCfg(STREAM_KINDS[1], selRx).tags, () => ["receivers/" + rx.id]);
+    renderTagEditor($("set-tags"), "device", ((status.config || {}).device || {}).tags, deviceTagPaths);
+}
+
 /* ---------- streams page: one tile per sender/receiver ---------- */
 const STREAM_KINDS = [
     {type: "sender", key: "senders", host: "st-tx", tag: "TX", bank: "out64", page: "sender"},
@@ -1010,10 +1133,8 @@ function firstFreeStart(list, channels) {
    every nmos resource has its own label, so renaming a sender tile names its
    source and flow explicitly as well - the node does not derive one from another */
 async function setStreamLabel(kind, s, label) {
-    const port = (status.nmos || {}).port || 8081;
-    const base = `http://${location.hostname}:${port}/x-nmos/annotation/v1.0/node`;
     const patch = async (path, value) => {
-        const r = await fetch(`${base}/${path}`, {
+        const r = await fetch(`${annotationBase()}/${path}`, {
             method: "PATCH", headers: {"Content-Type": "application/json"},
             body: JSON.stringify({label: value || null})
         });
@@ -1054,6 +1175,7 @@ function tileHtml(kind, s) {
             </div>
             <div class="t-fmt"></div>
             <div class="t-addr"></div>
+            <div class="t-tags"></div>
             <div class="t-route">
                 <label>${kind.type === "sender" ? "Channels" : "Max channels"}
                     <select class="t-ch">${chOpts}</select></label>
@@ -1155,6 +1277,12 @@ function updateTile(kind, tile, s) {
     const addrEl = tile.querySelector(".t-addr");
     addrEl.textContent = addr;
     addrEl.title = addr;
+
+    const tagsEl = tile.querySelector(".t-tags");
+    const tagsHtml = Object.entries(userTags(cfg.tags)).map(([name, values]) =>
+        `<span class="chip" title="${esc(name)}"><b>${esc(name.replace(/^urn:x-nmos:tag:/, ""))}</b> ${
+            esc(tagValues(values).join(", "))}</span>`).join("");
+    if (tagsEl.dataset.html !== tagsHtml) { tagsEl.dataset.html = tagsHtml; tagsEl.innerHTML = tagsHtml; }
 }
 
 function renderStreams() {

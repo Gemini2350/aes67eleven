@@ -92,6 +92,10 @@
                 <button class="btn" id="rx-monitor" title="Listen to this receiver locally (device: monitor.device)">Monitor: off</button>
             </div>
         </div>
+        <div class="card wide">
+            <h2>Tags <span class="hint" data-tip="NMOS tags of this receiver (IS-13). Controllers can read and change them as well."></span></h2>
+            <div id="rx-tags" class="tags-ed"></div>
+        </div>
     </div>
 </section>
 
@@ -137,6 +141,10 @@
                 <span class="sub" id="tx-apply-info" style="text-transform:none"></span>
             </div>
         </div>
+        <div class="card">
+            <h2>Tags <span class="hint" data-tip="NMOS tags of this sender (IS-13). Controllers can read and change them as well. Changing them does not interrupt the stream."></span></h2>
+            <div id="tx-tags" class="tags-ed"></div>
+        </div>
         <div class="card wide">
             <h2>SDP
                 <button class="btn right" id="tx-show-sdp">Show SDP</button>
@@ -158,6 +166,8 @@
                 <tr><td>Interface 2 <span class="sub">blue</span></td><td><select id="set-if2"></select></td></tr>
                 <tr><td>Playout delay</td><td><input id="set-delay" size="4"> ms</td></tr>
             </table>
+            <h2 style="margin-top:14px">Tags <span class="hint" data-tip="NMOS tags of the node and its device (IS-13). They apply right away, without Save."></span></h2>
+            <div id="set-tags" class="tags-ed"></div>
         </div>
         <div class="card">
             <h2>NMOS <span class="pill" id="set-nmos-pill">–</span></h2>
