@@ -18,7 +18,7 @@ function showPage(name) {
     $("page-" + name).classList.add("active");
     history.replaceState(null, "", "#" + name);
     if (name === "settings" || name === "dashboard") loadNetwork();
-    if (name === "receiver") loadSenders();
+    if (name === "receiver") { loadSenders(); loadSap(); }
     if (name === "player") loadPlayerFiles();
 }
 document.querySelectorAll(".tab").forEach(tab => { tab.onclick = () => showPage(tab.dataset.page); });
@@ -143,6 +143,17 @@ function render() {
     renderPlayers();
     renderStreams();
     renderTags();
+    renderSap();
+    {
+        //a service from before sap: no switches that would do nothing
+        document.querySelectorAll(".sap-row").forEach(row => { row.style.display = status.sap ? "" : "none"; });
+        const sap = status.sap || {};
+        const n = sap.announcing || 0, d = sap.discovered || 0;
+        $("set-sap-tx").textContent = !status.sap || !sap.announce ? "" : n ? `announcing ${n} stream${n === 1 ? "" : "s"}` : "no sender on air";
+        $("set-sap-rx").textContent = !status.sap || !sap.listen ? ""
+            : sap.port_busy ? "port 9875 is in use by another program"
+            : `${d} stream${d === 1 ? "" : "s"} found`;
+    }
 
     /* dashboard */
     pill($("d-ptp-state"), ptp.synced ? "Locked" : (ptp.masters && ptp.masters.length ? "Syncing…" : "No master"),
@@ -482,6 +493,79 @@ setInterval(() => {
     if ($("page-receiver").classList.contains("active")) loadSenders();
 }, 30000);
 
+/* ---------- sap streams (discovery without nmos) ---------- */
+let sapCache = [];
+async function loadSap() {
+    let r;
+    try { r = await api("/api/action/sap-sessions", "POST", {}); }
+    catch (e) { return; }       //an older service does not know sap - the card stays hidden
+    sapCache = (r.sessions || []).sort((a, b) =>
+        (a.name || "").localeCompare(b.name || "") || a.origin.localeCompare(b.origin));
+    renderSap();
+}
+
+/* the receiver is on a sap stream when it listens to the same group and port */
+function sapConnected(s) {
+    const rx = selRxStatus();
+    if (!rx.running) return false;
+    const mine = (rx.legs || []).map(l => `${l.multicast}:${l.port}`);
+    return (s.legs || []).some(l => mine.includes(`${l.multicast}:${l.port}`));
+}
+
+function renderSap() {
+    const sap = status.sap;
+    $("rx-sap-card").style.display = sap ? "" : "none";
+    if (!sap) return;
+    const host = $("rx-sap");
+    if (!sap.listen) { host.textContent = "SAP discovery is off (Setup)"; host.dataset.fp = ""; return; }
+    if (sap.port_busy) {
+        host.textContent = "port 9875 is in use by another program - no SAP discovery";
+        host.dataset.fp = "";
+        return;
+    }
+    const filter = ($("rx-sap-filter").value || "").trim().toLowerCase();
+    const list = sapCache.filter(s => !filter ||
+        `${s.name} ${s.origin} ${(s.legs || []).map(l => l.multicast).join(" ")}`.toLowerCase().includes(filter));
+    if (!list.length) {
+        host.textContent = sapCache.length ? "no stream matches the filter" : "no streams announced";
+        host.dataset.fp = "";
+        return;
+    }
+    const clockId = id => (id || "").toLowerCase().replace(/[:-]/g, "");
+    const gm = clockId((((status.ptp || {}).masters || []).find(m => m.selected) || {}).grandmaster);
+    const rows = list.map(s => {
+        const fmt = `${s.channels} ch · L${s.bits} · ${+(s.sample_rate / 1000).toFixed(1)} kHz · ${s.ptime_ms} ms`;
+        const addr = (s.legs || []).map(l => `${l.multicast}:${l.port}`).join(" · ");
+        //a stream on another grandmaster plays, but with clicks or drift
+        const otherClock = gm && s.grandmaster && clockId(s.grandmaster) !== gm;
+        return {s, connected: sapConnected(s), html: `<td>${esc(s.name) || "(unnamed)"}
+                <span class="fmt-chip">${esc(fmt)}</span>
+                ${otherClock ? '<span class="pill warn" title="Announced with another PTP grandmaster than the one this device follows">other clock</span>' : ""}
+                <div class="sub">${esc(addr)} · from ${esc(s.origin)}</div></td>`};
+    });
+    const fp = JSON.stringify(rows.map(r => [r.s.id, r.connected, r.html]));
+    if (host.dataset.fp === fp) return;
+    host.dataset.fp = fp;
+    host.innerHTML = `<table class="kv">` + rows.map((r, i) => `<tr>${r.html}
+        <td style="text-align:right">${r.connected
+            ? '<span class="pill ok">connected</span> <button class="btn" data-sap-off>Disconnect</button>'
+            : `<button class="btn" data-sap-on="${i}">Connect</button>`}</td></tr>`).join("") + `</table>`;
+    host.querySelectorAll("[data-sap-on]").forEach(btn => {
+        btn.onclick = async () => {
+            btn.textContent = "Connecting…";
+            await api("/api/action/receiver-connect", "POST",
+                      {sdp: rows[+btn.dataset.sapOn].s.sdp, stream: selRx}).catch(() => {});
+        };
+    });
+    host.querySelectorAll("[data-sap-off]").forEach(btn => {
+        btn.onclick = () => api("/api/action/receiver-disconnect", "POST", {stream: selRx}).catch(() => {});
+    });
+}
+$("rx-sap-filter").oninput = renderSap;
+setInterval(() => {
+    if ($("page-receiver").classList.contains("active")) loadSap();
+}, 5000);
+
 /* ---------- receiver controls ---------- */
 $("rx-connect").onclick = () => {
     const sdp = $("rx-sdp").value.trim();
@@ -768,6 +852,8 @@ $("set-save").onclick = async () => {
         "network.interface_primary": $("set-if1").value,
         "network.interface_secondary": $("set-if2").value,
         "receiver.playout_delay_ms": parseInt($("set-delay").value, 10),
+        ...(status.sap ? {"sap.announce": $("set-sap-announce").checked,
+                          "sap.listen": $("set-sap-listen").checked} : {}),
         "nmos.registry_override": override,
         "nmos.http_port": parseInt($("set-nmos-port").value, 10) || 8080
     };
@@ -838,6 +924,8 @@ async function loadConfig() {
     $("set-label").value = config.device.label;
     loadInterfaceOptions();
     $("set-delay").value = config.receiver.playout_delay_ms;
+    $("set-sap-announce").checked = (config.sap || {}).announce !== false;
+    $("set-sap-listen").checked = (config.sap || {}).listen !== false;
     {
         const m = /^(https?):\/\/([^:\/]+)(?::(\d+))?/.exec(config.nmos.registry_override || "");
         $("set-reg-scheme").value = m ? m[1] : "http";

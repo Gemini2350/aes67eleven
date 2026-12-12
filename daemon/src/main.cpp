@@ -45,6 +45,7 @@
 #include "ptp/ptpclient.h"
 #include "rtp/rtpreceiver.h"
 #include "rtp/rtpsender.h"
+#include "rtp/sap.h"
 #include "web/server.h"
 
 using namespace pan;
@@ -697,6 +698,12 @@ int main(int argc, char** argv)
     //(no microphone permission needed - capture goes through the driver's
     //tap property, the bridge is output-only, so no orange mic indicator)
 
+    //---- sap: discovery for gear without nmos ----
+    rtp::SapService sap;
+    sap.Configure(Interfaces(), Config::Get().GetValue<bool>("sap.listen", true),
+                  Config::Get().GetValue<bool>("sap.announce", true));
+    sap.Start();
+
     //---- nmos ----
     nmos::NmosNode node(ptpClient, vSenders, vReceivers);
     nmos::NmosNode::Callbacks callbacks;
@@ -705,7 +712,15 @@ int main(int argc, char** argv)
     std::vector<std::optional<rtp::SdpSession>> vRxSessions;
     auto StartReceiver = [&](size_t n, const rtp::SdpSession& session)
     {
-        vReceivers[n]->Configure(session, Interfaces(),
+        //a single stream goes to the first interface - unless sap heard it
+        //announced on the second network only, then that is where it is
+        auto vInterfaces = Interfaces();
+        if(session.vLegs.size() == 1)
+        {
+            auto sHeard = sap.InterfaceFor(session.vLegs[0].sMulticast, session.vLegs[0].nPort);
+            if(!sHeard.empty() && sHeard != vInterfaces[0]) { vInterfaces = {sHeard}; }
+        }
+        vReceivers[n]->Configure(session, vInterfaces,
                                  Config::Get().GetValue<int>("receiver.playout_delay_ms", 20),
                                  [](){ return Config::Get().GetValue<double>("receiver.gain_db", 0.0); });
     };
@@ -1128,6 +1143,7 @@ int main(int argc, char** argv)
         for(const auto& deck : playerDecks) { js["players"].push_back(deck.Status()); }
         js["config"] = Config::Get().GetJson();
         js["nmos"] = node.GetStatusJson();
+        js["sap"] = sap.GetStatusJson();
         js["nmos"]["server_up"] = bNmosUp;      //false = node api port is taken
         js["device"] = {
             {"attached", bDevicesUp.load()},
@@ -1158,6 +1174,10 @@ int main(int argc, char** argv)
         int nPort = Config::Get().GetValue<int>("nmos.http_port", 8080);
         int nStatus = 0;
 
+        if(sAction == "sap-sessions")
+        {
+            return {{"sessions", sap.GetSessionsJson()}};
+        }
         if(sAction == "list-interfaces")
         {
             //selectable interface list for the setup page
@@ -1691,6 +1711,48 @@ int main(int argc, char** argv)
             }
         }
 
+        //sap: announce what is on air, leg by leg - each network gets the plain
+        //single-stream sdp of the leg that leaves there (gear that finds
+        //streams through sap rarely understands a=group:DUP)
+        {
+            bool bAnnounce = Config::Get().GetValue<bool>("sap.announce", true);
+            sap.Configure(Interfaces(), Config::Get().GetValue<bool>("sap.listen", true), bAnnounce);
+            static std::map<std::string, rtp::SapService::Announcement> mapAnnounce;
+            std::map<std::string, rtp::SapService::Announcement> mapNow;
+            std::lock_guard<std::mutex> lg(topologyMutex);
+            //while ptp is away the senders pause and their sdp loses its
+            //grandmaster: keep what is announced, only drop stopped senders
+            bool bSynced = ptpClient.IsSynced();
+            for(size_t n = 0; bAnnounce && n < vSenders.size(); n++)
+            {
+                if(!vSenders[n]->IsRunning()) { continue; }
+                auto sPrefix = "tx" + std::to_string(n) + "/";
+                if(!bSynced)
+                {
+                    for(const auto& [sKey, announcement] : mapAnnounce)
+                    {
+                        if(sKey.rfind(sPrefix, 0) == 0) { mapNow[sKey] = announcement; }
+                    }
+                    continue;
+                }
+                auto session = vSenders[n]->DescribeSession();
+                for(const auto& leg : session.vLegs)
+                {
+                    for(const auto& sInterface : Interfaces())
+                    {
+                        if(leg.sSourceFilter.empty() || compat::InterfaceIp(sInterface) != leg.sSourceFilter) { continue; }
+                        auto single = session;
+                        single.vLegs = {leg};
+                        single.vLegs[0].sMid.clear();
+                        mapNow[sPrefix + sInterface] = {sInterface, rtp::GenerateSdp(single, leg.sSourceFilter, {leg.sSourceFilter})};
+                        break;
+                    }
+                }
+            }
+            mapAnnounce = mapNow;
+            sap.SetAnnouncements(mapAnnounce);
+        }
+
         if(!bNmosUp && Config::Get().GetValue<bool>("nmos.enabled", true))
         {
             bNmosUp = node.Start(Config::Get().GetValue<int>("nmos.http_port", 8080), Interfaces(), callbacks);
@@ -1858,6 +1920,7 @@ int main(int argc, char** argv)
     if(captureThread.joinable()) { captureThread.join(); }
     web.Stop();
     node.Stop();
+    sap.Stop();     //withdraws our announcements while the streams still run
     for(auto& pSender : vSenders) { pSender->Stop(); }
     for(auto& pTap : vRxTaps) { pTap->Shutdown(); }     //unblocks stuck playout writes
     for(auto& pReceiver : vReceivers) { pReceiver->Stop(); }

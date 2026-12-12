@@ -20,6 +20,8 @@ Linux as a Docker gateway.
   1 ms), placed anywhere on the device channels.
 - **ST 2022-7** seamless redundancy on two interfaces.
 - **NMOS**: IS-04, IS-05, IS-08, IS-12, IS-13, BCP-008 sender and receiver monitors.
+- **SAP** announcement and discovery, for gear without NMOS (Dante in AES67
+  mode, Ravenna, …).
 - **Web UI** with stream tiles, level meters and PTP status, plus a four-deck
   WAV/MP3 player and a local monitor output.
 - **Linux / Docker gateway** for amd64 and arm64.

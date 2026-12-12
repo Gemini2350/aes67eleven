@@ -108,6 +108,21 @@ free channel mapping:
   had when the stream started. When a stream interface shows a new address (new
   network, DHCP change, dock plugged back in), the daemon reopens all senders
   and lets connected receivers join their groups again, within about a second.
+- **SAP** (RFC 2974, group `239.255.255.255` port `9875`), switched under
+  "Setup & PTP" (`sap.announce`, `sap.listen`, both on by default, applied
+  without a restart):
+  - *Announce*: every sender that is on air is announced right away and then
+    every 30 s, and withdrawn with a deletion packet when it stops, when its
+    SDP changes or when the service stops. With two interfaces each network
+    gets the plain single-stream SDP of the leg that leaves there, not the
+    `a=group:DUP` description — gear that finds streams through SAP rarely
+    understands it. A sender is only announced once PTP has locked.
+  - *Discovery*: announcements from other devices are listed on the receiver's
+    "Details" view with format, address and origin, and connect with one
+    click (the same path as a pasted SDP). An entry goes when its deletion
+    packet arrives, or after five missed announcements (150 s at least). The
+    two legs of an ST 2022-7 stream show as two entries; a stream that was
+    heard on the second network only is received on the second interface.
 
 ## Monitor mode (listen to received audio locally)
 

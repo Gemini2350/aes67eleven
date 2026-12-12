@@ -1,4 +1,5 @@
 #include "sdp.h"
+#include <cctype>
 #include <cstdio>
 #include <sstream>
 
@@ -170,7 +171,11 @@ std::string pan::rtp::GenerateSdp(const SdpSession& session, const std::string& 
             << "a=recvonly\r\n";
         if(!session.sPtpGrandmaster.empty())
         {
-            sdp << "a=ts-refclk:ptp=IEEE1588-2008:" << session.sPtpGrandmaster << ":" << session.nPtpDomain << "\r\n";
+            //RFC 7273: the clock identity as an EUI-64 with dashes - with colons
+            //a strict parser cannot tell where the domain starts
+            auto sGrandmaster = session.sPtpGrandmaster;
+            for(auto& c : sGrandmaster) { c = c == ':' ? '-' : static_cast<char>(toupper(static_cast<unsigned char>(c))); }
+            sdp << "a=ts-refclk:ptp=IEEE1588-2008:" << sGrandmaster << ":" << session.nPtpDomain << "\r\n";
         }
         sdp << "a=mediaclk:direct=0\r\n";
         if(session.vLegs.size() > 1)

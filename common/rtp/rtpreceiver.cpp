@@ -89,6 +89,7 @@ bool RtpReceiver::Configure(const SdpSession& session, const std::vector<std::st
         leg.sInterface = nLeg < vInterfaces.size() && !vInterfaces[nLeg].empty()
                              ? vInterfaces[nLeg] : vInterfaces[0];
         leg.sMulticast = session.vLegs[nLeg].sMulticast;
+        leg.nPort = session.vLegs[nLeg].nPort;
         leg.nReceived = 0;
         leg.nLost = 0;
         leg.nSocket = OpenLegSocket(leg.sInterface, leg.sMulticast, session.vLegs[nLeg].nPort);
@@ -398,6 +399,7 @@ json RtpReceiver::GetStatusJson() const
         js["legs"].push_back({
             {"interface", leg.sInterface},
             {"multicast", leg.sMulticast},
+            {"port", leg.nPort},
             {"active", leg.bActive.load()},
             {"received", leg.nReceived.load()},
             {"lost", leg.nLost.load()}

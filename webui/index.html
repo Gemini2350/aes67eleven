@@ -81,6 +81,12 @@
             </h2>
             <div id="rx-senders" class="sub">–</div>
         </div>
+        <div class="card wide" id="rx-sap-card">
+            <h2>SAP streams <span class="hint" data-tip="Streams announced on the network through SAP - how gear without NMOS shows what it sends (Dante in AES67 mode, Ravenna, …). Switch discovery on or off under Setup."></span>
+                <input id="rx-sap-filter" placeholder="Filter…" size="16" class="right">
+            </h2>
+            <div id="rx-sap" class="sub">–</div>
+        </div>
         <div class="card wide">
             <h2>Manual (SDP) <span class="hint" data-tip="Fallback without NMOS: paste the sender's SDP (a=group:DUP supported)"></span></h2>
             <textarea id="rx-sdp" placeholder="Paste SDP here (a=group:DUP supported)…" rows="4"></textarea>
@@ -165,6 +171,8 @@
                 <tr><td>Interface 1 <span class="sub">amber</span></td><td><select id="set-if1"></select></td></tr>
                 <tr><td>Interface 2 <span class="sub">blue</span></td><td><select id="set-if2"></select></td></tr>
                 <tr><td>Playout delay</td><td><input id="set-delay" size="4"> ms</td></tr>
+                <tr class="sap-row"><td>SAP announce <span class="hint" data-tip="Announces every running sender on 239.255.255.255:9875, so that gear without NMOS finds it (Dante in AES67 mode, Ravenna, …). With two interfaces each network gets the stream of its own leg."></span></td><td><label class="switch"><input type="checkbox" id="set-sap-announce"><span></span></label> <span class="sub" id="set-sap-tx"></span></td></tr>
+                <tr class="sap-row"><td>SAP discovery <span class="hint" data-tip="Listens for streams other devices announce through SAP and lists them on the receiver's Details view."></span></td><td><label class="switch"><input type="checkbox" id="set-sap-listen"><span></span></label> <span class="sub" id="set-sap-rx"></span></td></tr>
             </table>
             <h2 style="margin-top:14px">Tags <span class="hint" data-tip="NMOS tags of the node and its device (IS-13). They apply right away, without Save."></span></h2>
             <div id="set-tags" class="tags-ed"></div>

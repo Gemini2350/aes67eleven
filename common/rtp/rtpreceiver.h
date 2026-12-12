@@ -70,6 +70,7 @@ namespace pan::rtp
                 int nSocket = -1;
                 std::string sInterface;
                 std::string sMulticast;
+                uint16_t nPort = 0;
                 std::atomic<uint64_t> nReceived{0};
                 std::atomic<uint64_t> nLost{0};
                 std::atomic<bool> bActive{false};
