@@ -12,6 +12,10 @@ namespace aes67vsc
             bool Start(const std::string&, double) { return false; }
             void Stop() {}
             void SetChannels(int, int) {}
+            void SetName(const std::string&) {}
+            void SetGainDb(double) {}
+            bool IsRunning() const { return false; }
+            std::string Device() const { return ""; }
             void Feed(const float*, size_t, size_t) {}
             nlohmann::json GetStatusJson() const
             {

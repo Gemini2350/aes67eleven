@@ -95,9 +95,26 @@ function applyMeters(m) {
     updateBank($("bank-out"), m.out64 || []);
     //per-stream meters: one bar per stream channel, sliced out of the 64ch
     //device banks via the stream's channel map
-    updateStreamBank($("rx-meters"), selRxStatus(), m.in64 || []);
+    if (isSpeakerRx(selRx)) updateSpeakerBank($("rx-meters"), (m.rx_all || [])[selRx]);
+    else updateStreamBank($("rx-meters"), selRxStatus(), m.in64 || []);
     updateStreamBank($("tx-meters"), selTxStatus(), m.out64 || []);
     updateTileMeters(m);
+}
+
+/* the speaker receiver plays on this machine's speakers, not on device channels */
+const isSpeakerRx = index => !!((((status.config || {}).receivers) || [])[index] || {}).speaker;
+function updateSpeakerBank(el, levels) {
+    if (!el) return;
+    if (el.dataset.fp !== "speaker") {
+        el.dataset.fp = "speaker";
+        el.innerHTML = ["L", "R"].map(side =>
+            `<div class="bar" title="Speaker ${side === "L" ? "left" : "right"}"><i></i><b>${side}</b></div>`).join("");
+    }
+    [...el.children].forEach((bar, i) => {
+        const db = (levels || [])[i] ?? -120;
+        bar.firstElementChild.style.height = meterWidth(db);
+        bar.classList.toggle("hot", db > -3);
+    });
 }
 
 const playerChannelName = ch => `Player ${Math.floor((ch - 64) / 2) + 1} ${(ch - 64) % 2 ? "right" : "left"}`;
@@ -223,6 +240,8 @@ function render() {
                                   : (monElsewhere ? `RX ${(monCfg.stream || 0) + 1}` : "off"));
     $("rx-monitor").classList.toggle("primary", monitorMine && !!lmon.running);
     $("rx-monitor").title = `Listen to RX ${selRx + 1} locally · device: ` + (lmon.device || monCfg.device || "default");
+    //the speaker receiver is not on the device channels the monitor taps - and plays locally anyway
+    $("rx-monitor").style.display = isSpeakerRx(selRx) ? "none" : "";
 
     /* the connected badge in the sender list follows is-05/registry state
        live, e.g. when an external controller patches this receiver */
@@ -863,6 +882,11 @@ $("set-save").onclick = async () => {
     const before = config;
     const get = key => key.split(".").reduce((o, k) => (o || {})[k], before);
     const needsRestart = RESTART_KEYS.some(k => String(get(k) ?? "") !== String(updates[k] ?? ""));
+    //only what changed: an unchanged interface must not restart ptp and the
+    //senders, an unchanged playout delay must not restart the receivers
+    for (const key of Object.keys(updates)) {
+        if (String(get(key) ?? "") === String(updates[key] ?? "")) delete updates[key];
+    }
     await setConfig(updates);
     if (needsRestart) {
         $("set-save-info").textContent = "restarting service…";
@@ -1250,6 +1274,18 @@ async function setStreamLabel(kind, s, label) {
 
 function tileHtml(kind, s) {
     const chOpts = [1, 2, 3, 4, 5, 6, 7, 8].map(n => `<option value="${n}">${n}</option>`).join("");
+    const speaker = kind.type === "receiver" && isSpeakerRx(s.index);
+    const route = speaker
+        ? `<div class="t-route">
+                <label class="switch" title="Speakers on or off - the receiver stays connected"><input type="checkbox" class="t-spk"><span></span></label>
+                <span class="t-range t-spk-text"></span>
+           </div>`
+        : `<div class="t-route">
+                <label>${kind.type === "sender" ? "Channels" : "Max channels"}
+                    <select class="t-ch">${chOpts}</select></label>
+                <label>Start ch <input class="t-start" type="number" min="1" max="64"></label>
+                <span class="t-range"></span>
+            </div>`;
     const actions = kind.type === "sender"
         ? `<button class="btn sm go t-toggle">Start</button>`
         : `<button class="btn sm primary t-connect">Connect…</button>
@@ -1264,12 +1300,7 @@ function tileHtml(kind, s) {
             <div class="t-fmt"></div>
             <div class="t-addr"></div>
             <div class="t-tags"></div>
-            <div class="t-route">
-                <label>${kind.type === "sender" ? "Channels" : "Max channels"}
-                    <select class="t-ch">${chOpts}</select></label>
-                <label>Start ch <input class="t-start" type="number" min="1" max="64"></label>
-                <span class="t-range"></span>
-            </div>
+            ${route}
             <div class="bank small t-meters"></div>
             <div class="t-actions">
                 ${actions}
@@ -1292,8 +1323,13 @@ function wireTiles(kind, host) {
         const map = () => current(index).channel_map || [0];
         const start = () => { const first = map()[0]; return first != null && first < 64 ? first : 0; };
         tile.querySelector(".t-label").onchange = e => setStreamLabel(kind, current(index), e.target.value.trim());
-        tile.querySelector(".t-ch").onchange = e => remap(index, start(), +e.target.value);
-        tile.querySelector(".t-start").onchange = e => remap(index, (parseInt(e.target.value, 10) || 1) - 1, map().length);
+        const spk = tile.querySelector(".t-spk");
+        if (spk) {
+            spk.onchange = () => setConfig({[`receivers.${index}.speaker_on`]: spk.checked});
+        } else {
+            tile.querySelector(".t-ch").onchange = e => remap(index, start(), +e.target.value);
+            tile.querySelector(".t-start").onchange = e => remap(index, (parseInt(e.target.value, 10) || 1) - 1, map().length);
+        }
         tile.querySelector(".t-details").onclick = () => {
             if (kind.type === "sender") { selTx = index; } else { selRx = index; }
             loadConfig();
@@ -1319,6 +1355,9 @@ function wireTiles(kind, host) {
             await api("/api/action/stream-remove", "POST", {type: kind.type, index}).catch(alert);
         };
     });
+    const addSpeaker = host.querySelector("[data-add-speaker]");
+    if (addSpeaker) addSpeaker.onclick = () =>
+        api("/api/action/stream-add", "POST", {type: "receiver", speaker: true}).catch(alert);
     host.querySelector("[data-add]").onclick = async () => {
         const list = status[kind.key] || [];
         await api("/api/action/stream-add", "POST",
@@ -1332,12 +1371,22 @@ function updateTile(kind, tile, s) {
     const map = s.channel_map || [];
     const setIfIdle = (el, value) => { if (document.activeElement !== el && el.value != value) el.value = value; };
     setIfIdle(tile.querySelector(".t-label"), cfg.label || "");
-    setIfIdle(tile.querySelector(".t-ch"), map.length || 1);
-    setIfIdle(tile.querySelector(".t-start"), (map[0] != null && map[0] < 64 ? map[0] : 0) + 1);
-    //a receiver channel can land on several device channels (IS-08)
-    const fanned = (s.channel_routes || []).some(r => r.length > 1);
-    tile.querySelector(".t-range").textContent = !map.length ? "" :
-        isContiguous(map) && !fanned ? `→ device ch ${map[0] + 1}–${map[map.length - 1] + 1}` : "→ custom map";
+    const spk = tile.querySelector(".t-spk");
+    if (spk) {
+        const on = cfg.speaker_on !== false;
+        const out = status.speaker || {};
+        if (document.activeElement !== spk) spk.checked = on;
+        tile.querySelector(".t-spk-text").textContent = !on ? "Speakers off"
+            : out.running ? `→ ${out.device_name || "speakers"}`
+            : s.running ? "→ speakers not available" : "→ this Mac's speakers";
+    } else {
+        setIfIdle(tile.querySelector(".t-ch"), map.length || 1);
+        setIfIdle(tile.querySelector(".t-start"), (map[0] != null && map[0] < 64 ? map[0] : 0) + 1);
+        //a receiver channel can land on several device channels (IS-08)
+        const fanned = (s.channel_routes || []).some(r => r.length > 1);
+        tile.querySelector(".t-range").textContent = !map.length ? "" :
+            isContiguous(map) && !fanned ? `→ device ch ${map[0] + 1}–${map[map.length - 1] + 1}` : "→ custom map";
+    }
 
     let cls = "off", text, fmt, addr;
     const legs = (s.legs || []).filter(l => l.multicast).map(l => `${l.multicast}:${l.port}`).join(" · ");
@@ -1353,6 +1402,7 @@ function updateTile(kind, tile, s) {
         text = s.receiving ? "Receiving" : (s.running ? "No signal" : "Idle");
         cls = s.receiving ? "ok" : (s.running ? "warn" : "off");
         fmt = s.running ? `L${s.bits || 24} / 48 kHz / ${s.channels || "?"} ch` : "not connected";
+        if (spk) tile.querySelector(".tag").textContent = `${kind.tag} ${s.index + 1} · Speaker`;
         addr = s.running ? [s.session_name, legs].filter(Boolean).join(" · ") : "";
         //one primary action at a time - four buttons do not fit a tile
         tile.querySelector(".t-disc").style.display = s.running ? "" : "none";
@@ -1378,11 +1428,15 @@ function renderStreams() {
         const host = $(kind.host);
         if (!host) continue;
         const list = status[kind.key] || [];
-        const fp = JSON.stringify(list.map(s => s.id));
+        //one receiver may play on this machine's speakers (not on the gateway)
+        const speakers = kind.type === "receiver" ? list.map(s => isSpeakerRx(s.index)) : [];
+        const canAddSpeaker = kind.type === "receiver" && (status.speaker || {}).available === true && !speakers.includes(true);
+        const fp = JSON.stringify([list.map(s => s.id), speakers, canAddSpeaker]);
         if (host.dataset.fp !== fp) {
             host.dataset.fp = fp;
             host.innerHTML = list.map(s => tileHtml(kind, s)).join("") +
-                `<div class="tile add" data-add="${kind.type}"><span class="plus">+</span>Add ${kind.type}</div>`;
+                `<div class="tile add" data-add="${kind.type}"><span class="plus">+</span>Add ${kind.type}</div>` +
+                (canAddSpeaker ? `<div class="tile add" data-add-speaker title="A receiver that plays on this Mac's speakers instead of the device channels"><span class="plus">+</span>Add speaker receiver</div>` : "");
             wireTiles(kind, host);
         }
         list.forEach(s => updateTile(kind, host.querySelector(`[data-tile="${s.index}"]`), s));
@@ -1405,7 +1459,9 @@ function updateTileMeters(m) {
         if (!host || !host.offsetParent) continue;      //page hidden - skip the 20 Hz work
         (status[kind.key] || []).forEach(s => {
             const tile = host.querySelector(`[data-tile="${s.index}"]`);
-            if (tile) updateStreamBank(tile.querySelector(".t-meters"), s, m[kind.bank] || []);
+            if (!tile) return;
+            if (kind.type === "receiver" && isSpeakerRx(s.index)) updateSpeakerBank(tile.querySelector(".t-meters"), (m.rx_all || [])[s.index]);
+            else updateStreamBank(tile.querySelector(".t-meters"), s, m[kind.bank] || []);
         });
     }
 }

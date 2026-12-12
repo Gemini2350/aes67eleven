@@ -349,6 +349,11 @@ int main(int argc, char** argv)
     TxFanout txFanout;
     RxMixer rxMixer;
     MonitorOut monitor;
+    //the speaker receiver's output: a receiver that plays on the speakers of
+    //this machine instead of landing on the device channels
+    MonitorOut speaker;
+    speaker.SetName("speaker");
+    speaker.SetChannels(0, 1);
     //the vectors are long-lived (NmosNode holds references); topology changes
     //refill them under the topology mutex while the nmos server is stopped
     std::vector<std::unique_ptr<rtp::RtpSender>> vSenders;
@@ -400,6 +405,7 @@ int main(int argc, char** argv)
         for(size_t n = 0; n < jsReceivers.size() && n < kMaxStreams; n++)
         {
             vRxTaps.push_back(std::make_shared<RxTap>(routing::ReceiverMap(jsReceivers[n], n).size()));
+            vRxTaps.back()->SetSpeaker(!kGatewayEngine && jsReceivers[n].value("speaker", false));
             vReceivers.push_back(std::make_unique<rtp::RtpReceiver>(ptpClient, *vRxTaps.back()));
         }
         ApplyRxRoutes();
@@ -452,6 +458,7 @@ int main(int argc, char** argv)
         }
     };
     rxMixer.SetMonitor(&monitor);
+    rxMixer.SetSpeaker(&speaker);
     ApplyMonitor();
 
     {
@@ -1166,6 +1173,7 @@ int main(int argc, char** argv)
             js["device"]["capture_driver"] = sCaptureDiag;
         }
         js["monitor"] = monitor.GetStatusJson();
+        js["speaker"] = speaker.GetStatusJson();
         if(auto* pIs12 = node.GetIs12()) { js["monitors"] = pIs12->GetMonitorJson(); }
         return js;
     };
@@ -1223,6 +1231,17 @@ int main(int argc, char** argv)
             std::unique_lock<std::mutex> cfg(routeConfigMutex);
             auto jsStreams = StreamArray(sKey);
             if(jsStreams.size() >= kMaxStreams) { return {{"error", "stream limit reached"}}; }
+            //a receiver that plays on the speakers of this machine. one of
+            //them: there is one pair of speakers
+            bool bSpeaker = sType == "receiver" && jsBody.value("speaker", false);
+            if(bSpeaker)
+            {
+                if(kGatewayEngine) { return {{"error", "no local audio output on this platform"}}; }
+                for(const auto& jsStream : jsStreams)
+                {
+                    if(jsStream.value("speaker", false)) { return {{"error", "there is a speaker receiver already"}}; }
+                }
+            }
 
             size_t nIndex = jsStreams.size();
             //deterministic slot uid: re-creating a removed stream yields the
@@ -1245,7 +1264,8 @@ int main(int argc, char** argv)
             if(sStreamLabel.empty())
             {
                 auto sDevice = Config::Get().GetValue<std::string>("device.label", "");
-                sStreamLabel = (sDevice.empty() ? "AES67eleven" : sDevice) + " " + sType + " " + std::to_string(nIndex + 1);
+                sStreamLabel = (sDevice.empty() ? "AES67eleven" : sDevice) + " " +
+                               (bSpeaker ? std::string("speaker") : sType + " " + std::to_string(nIndex + 1));
             }
             if(jsBody.contains("channel_map")) { jsEntry["channel_map"] = jsBody["channel_map"]; }
             if(sType == "sender")
@@ -1269,6 +1289,13 @@ int main(int argc, char** argv)
             else
             {
                 jsEntry["label"] = sStreamLabel;
+                if(bSpeaker)
+                {
+                    jsEntry["speaker"] = true;
+                    jsEntry["speaker_on"] = true;
+                    jsEntry["channels"] = 2;
+                    jsEntry["channel_map"] = json::array({nullptr, nullptr});   //not on the device
+                }
             }
             jsStreams.push_back(jsEntry);
             Config::Get().SetValue(sKey, jsStreams);
@@ -1598,6 +1625,16 @@ int main(int argc, char** argv)
                       }
                       if(sKey.rfind("monitor.", 0) == 0) { bMonitorChanged = true; }
                       if(sKey.rfind("device.", 0) == 0 || sKey.rfind("node.", 0) == 0) { bBump = true; }
+                      if(sKey == "receiver.playout_delay_ms")
+                      {
+                          //the delay is set when a receiver starts: start the
+                          //connected ones again (a short gap), the others
+                          //pick it up when they connect
+                          for(size_t nRx = 0; nRx < vReceivers.size() && nRx < vRxSessions.size(); nRx++)
+                          {
+                              if(vRxSessions[nRx]) { StartReceiver(nRx, *vRxSessions[nRx]); }
+                          }
+                      }
                       if(sKey == "ptp.domain") { ptpClient.SetDomain(jsValue.get<int>()); }
                       if(sKey == "ptp.domain_auto") { ptpClient.SetAutoDomain(jsValue.get<bool>()); }
                       if(sKey == "receiver.monitor_left" || sKey == "receiver.monitor_right")
@@ -1647,6 +1684,9 @@ int main(int argc, char** argv)
             bridge.Close();
             mainDevice.Close();
             OpenDevices();
+            //the output devices are gone with it as well
+            speaker.Stop();         //started again below
+            ApplyMonitor();
         }
         else if(!bDevicesUp)
         {
@@ -1708,6 +1748,37 @@ int main(int argc, char** argv)
                     }
                 }
                 node.BumpVersion();
+            }
+        }
+
+        //the speaker receiver's output runs while that receiver is connected
+        //and switched on - not all day, these are somebody's speakers
+        {
+            bool bWanted = false;
+            {
+                std::lock_guard<std::mutex> lg(topologyMutex);
+                auto jsReceivers = StreamArray("receivers");
+                for(size_t n = 0; n < vReceivers.size() && n < jsReceivers.size(); n++)
+                {
+                    bWanted = bWanted || (vRxTaps[n]->IsSpeaker() && jsReceivers[n].value("speaker_on", true) &&
+                                          vReceivers[n]->IsRunning());
+                }
+            }
+            auto sDevice = Config::Get().GetValue<std::string>("speaker.device", "builtin");
+            auto dGain = Config::Get().GetValue<double>("speaker.gain_db", 0.0);
+            static int nRetryIn = 0;    //a device that does not open is tried again every 10 s
+            if(!bWanted)
+            {
+                if(speaker.IsRunning()) { speaker.Stop(); LOG_INFO("speaker") << "off"; }
+                nRetryIn = 0;
+            }
+            else if(!speaker.IsRunning() || speaker.Device() != sDevice)
+            {
+                if(nRetryIn-- <= 0 && !speaker.Start(sDevice, dGain)) { nRetryIn = 10; }
+            }
+            else
+            {
+                speaker.SetGainDb(dGain);
             }
         }
 
@@ -1925,6 +1996,7 @@ int main(int argc, char** argv)
     for(auto& pTap : vRxTaps) { pTap->Shutdown(); }     //unblocks stuck playout writes
     for(auto& pReceiver : vReceivers) { pReceiver->Stop(); }
     monitor.Stop();
+    speaker.Stop();
     bridge.Close();
     mainDevice.Close();
     ptpClient.Stop();

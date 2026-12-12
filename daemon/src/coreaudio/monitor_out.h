@@ -16,8 +16,12 @@ namespace aes67vsc
     class MonitorOut
     {
         public:
-            /** sDevice: "default" (system output), device name, or device uid **/
+            /** sDevice: "default" (system output), "builtin" (the speakers of
+            *   this mac), device name, or device uid **/
             bool Start(const std::string& sDevice, double dGainDb);
+            /** what the log calls this output ("monitor", "speaker") **/
+            void SetName(const std::string& sName) { m_sName = sName; }
+            const std::string& Device() const { return m_sDevice; }
             void Stop();
             bool IsRunning() const { return m_bRun.load(); }
 
@@ -41,5 +45,7 @@ namespace aes67vsc
             std::atomic<uint64_t> m_nTrimmed{0};
             std::atomic<uint64_t> m_nLastFeedNs{0};
             std::string m_sDevice;
+            std::string m_sDeviceName;      //as macos names the device we opened
+            std::string m_sName = "monitor";
     };
 }

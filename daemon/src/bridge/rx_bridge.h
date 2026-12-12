@@ -40,6 +40,7 @@ namespace aes67vsc
             bool Write(const float* pInterleaved, size_t nFrames, size_t nChannels, double dGainDb) override
             {
                 const size_t nWidth = m_nWidth;
+                m_nStreamChannels.store(nChannels, std::memory_order_relaxed);
                 float fGain = static_cast<float>(std::pow(10.0, dGainDb/20.0));
                 if(m_vScratch.size() < nFrames*nWidth) { m_vScratch.resize(nFrames*nWidth); }
                 size_t nCopy = std::min(nChannels, nWidth);
@@ -68,10 +69,14 @@ namespace aes67vsc
             uint64_t Underruns() const override { return m_nUnderruns.load(); }
 
             //--- render side ---
-            /** pop up to nFrames of this slice and scatter onto the device buffer **/
-            void Render(float* pDeviceFrames, size_t nFrames)
+            /** pop up to nFrames of this slice and scatter onto the device
+            *   buffer. a speaker tap adds its first two channels to pSpeaker
+            *   (stereo, interleaved) as well; a mono stream goes to both sides **/
+            void Render(float* pDeviceFrames, size_t nFrames, float* pSpeaker = nullptr)
             {
                 auto pRoutes = std::atomic_load(&m_pRoutes);
+                const bool bSpeaker = pSpeaker && m_bSpeaker.load(std::memory_order_relaxed);
+                const size_t nRight = m_nWidth > 1 && m_nStreamChannels.load(std::memory_order_relaxed) > 1 ? 1 : 0;
                 float aFrame[kMaxStreamChannels];
                 for(size_t nFrame = 0; nFrame < nFrames; nFrame++)
                 {
@@ -85,8 +90,17 @@ namespace aes67vsc
                     {
                         pOut[route.nDevice] = aFrame[route.nStream];
                     }
+                    if(bSpeaker)
+                    {
+                        pSpeaker[nFrame*2] += aFrame[0];
+                        pSpeaker[nFrame*2+1] += aFrame[nRight];
+                    }
                 }
             }
+
+            /** this receiver plays on the local speakers **/
+            void SetSpeaker(bool bSpeaker) { m_bSpeaker.store(bSpeaker); }
+            bool IsSpeaker() const { return m_bSpeaker.load(std::memory_order_relaxed); }
 
             void SetExpectAudio(bool bExpect) { m_bExpectAudio.store(bExpect); }
             void Shutdown() { m_bRun.store(false); }
@@ -109,11 +123,13 @@ namespace aes67vsc
             std::vector<float> m_vScratch;
             std::atomic<bool> m_bRun{true};
             std::atomic<bool> m_bExpectAudio{false};
+            std::atomic<bool> m_bSpeaker{false};
+            std::atomic<size_t> m_nStreamChannels{2};   //of the stream last written
             std::atomic<uint64_t> m_nUnderruns{0};
     };
 
     /** Composes the live receiver slices into the 64ch render buffer and feeds
-    *   the local monitor. The io proc walks an immutable snapshot swapped
+    *   the local monitor and the speaker output. The io proc walks an immutable snapshot swapped
     *   atomically on topology changes.
     **/
     class RxMixer
@@ -134,7 +150,18 @@ namespace aes67vsc
             {
                 memset(pDeviceFrames, 0, nFrames * kChannels * sizeof(float));
                 auto pTaps = std::atomic_load(&m_pTaps);
-                for(const auto& pTap : *pTaps) { pTap->Render(pDeviceFrames, nFrames); }
+                //speaker receivers do not land on the device: they are summed
+                //onto a stereo bus of their own (preallocated - this is the io proc)
+                auto* pSpeakerOut = m_pSpeaker.load(std::memory_order_relaxed);
+                float* pSpeaker = pSpeakerOut && nFrames*2 <= m_vSpeaker.size() ? m_vSpeaker.data() : nullptr;
+                if(pSpeaker) { memset(pSpeaker, 0, nFrames * 2 * sizeof(float)); }
+                bool bSpeakerTap = false;
+                for(const auto& pTap : *pTaps)
+                {
+                    pTap->Render(pDeviceFrames, nFrames, pSpeaker);
+                    bSpeakerTap = bSpeakerTap || pTap->IsSpeaker();
+                }
+                if(pSpeaker && bSpeakerTap) { pSpeakerOut->Feed(pSpeaker, 2, nFrames); }
                 if(auto* pMonitor = m_pMonitor.load(std::memory_order_relaxed))
                 {
                     pMonitor->Feed(pDeviceFrames, kChannels, nFrames);
@@ -142,9 +169,12 @@ namespace aes67vsc
             }
 
             void SetMonitor(MonitorOut* pMonitor) { m_pMonitor.store(pMonitor); }
+            void SetSpeaker(MonitorOut* pSpeaker) { m_pSpeaker.store(pSpeaker); }
 
         private:
             std::shared_ptr<const Taps> m_pTaps;
             std::atomic<MonitorOut*> m_pMonitor{nullptr};
+            std::atomic<MonitorOut*> m_pSpeaker{nullptr};
+            std::vector<float> m_vSpeaker = std::vector<float>(16384 * 2);
     };
 }

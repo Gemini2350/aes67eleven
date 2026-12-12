@@ -17,15 +17,24 @@ bool MonitorOut::Start(const std::string& sDevice, double dGainDb)
     if(sDevice == kDeviceUidMain || sDevice == kDeviceUidBridge ||
        sDevice == "AES67" || sDevice == "AES67eleven" || sDevice == "AES67 Bridge")
     {
-        LOG_ERROR("monitor") << "refusing to monitor onto " << sDevice;
+        LOG_ERROR(m_sName.c_str()) << "refusing to monitor onto " << sDevice;
         return false;
     }
 
     if(!m_device.OpenOutput(sDevice, 256))
     {
-        LOG_ERROR("monitor") << "output device '" << sDevice << "' not found";
+        LOG_ERROR(m_sName.c_str()) << "output device '" << sDevice << "' not found";
         return false;
     }
+    m_sDeviceName = m_device.Name();
+    //our own devices again, this time by what "default" resolved to
+    if(m_sDeviceName == "AES67eleven" || m_sDeviceName == "AES67 Bridge")
+    {
+        LOG_ERROR(m_sName.c_str()) << "refusing to play onto " << m_sDeviceName;
+        m_device.Close();
+        return false;
+    }
+    m_device.EnsureSampleRate(48000.0);     //the stream is 48 kHz, there is no converter in this path
 
     m_ring.Clear();
     m_bRun = true;
@@ -68,10 +77,10 @@ bool MonitorOut::Start(const std::string& sDevice, double dGainDb)
     {
         m_bRun = false;
         m_device.Close();
-        LOG_ERROR("monitor") << "could not start io on '" << sDevice << "'";
+        LOG_ERROR(m_sName.c_str()) << "could not start io on '" << sDevice << "'";
         return false;
     }
-    LOG_INFO("monitor") << "monitoring on '" << sDevice << "' gain " << dGainDb << " dB";
+    LOG_INFO(m_sName.c_str()) << "playing on '" << m_sDeviceName << "' gain " << dGainDb << " dB";
     return true;
 }
 
@@ -115,6 +124,8 @@ json MonitorOut::GetStatusJson() const
     return {
         {"running", m_bRun.load()},
         {"device", m_sDevice},
+        {"device_name", m_bRun.load() ? m_sDeviceName : ""},
+        {"available", true},
         {"fill_frames", m_ring.FillFrames()},
         {"underruns", m_nUnderruns.load()},
         {"trimmed", m_nTrimmed.load()},

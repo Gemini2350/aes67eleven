@@ -23,7 +23,8 @@ Linux as a Docker gateway.
 - **SAP** announcement and discovery, for gear without NMOS (Dante in AES67
   mode, Ravenna, …).
 - **Web UI** with stream tiles, level meters and PTP status, plus a four-deck
-  WAV/MP3 player and a local monitor output.
+  WAV/MP3 player, a local monitor output and a receiver that plays straight
+  on the Mac's speakers.
 - **Linux / Docker gateway** for amd64 and arm64.
 
 ## Install on macOS

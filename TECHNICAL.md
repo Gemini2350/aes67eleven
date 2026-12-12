@@ -138,6 +138,25 @@ The daemon can route the receiver's monitor channels (monitor matrix in the UI,
 - The monitor path runs on the output device's crystal (not PTP): drift is absorbed
   by trim/silence — meant for listening, not as a synchronous output.
 
+## Speaker receiver (a receiver that plays on the Mac's speakers)
+
+One receiver can play on the speakers of the Mac instead of landing on the
+device channels: "Add speaker receiver" on the Streams page. It is a normal
+receiver towards the network — its own NMOS receiver, connectable through
+NMOS, SAP or a pasted SDP — with up to two channels (a mono stream plays on
+both sides).
+
+- The switch on its tile turns the speakers on and off without disconnecting
+  the stream (`receivers.N.speaker_on`).
+- The output device only runs while that receiver is connected and switched
+  on. It is the built-in speakers by default (`speaker.device`: `"builtin"` |
+  `"default"` = system output | device name | device UID), level through the
+  Mac's volume keys or `speaker.gain_db`. The device is switched to 48 kHz if
+  it runs on another rate.
+- Like the monitor, this path runs on the speakers' crystal, not on PTP: meant
+  for listening, not as a synchronous output. Not available on the Linux
+  gateway.
+
 ## Player
 
 The web UI has a **Player** tab with 4 decks: upload WAV/MP3 (decoded to 48 kHz on

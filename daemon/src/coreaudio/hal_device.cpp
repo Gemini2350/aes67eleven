@@ -10,6 +10,76 @@ namespace
     {
         return {nSelector, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain};
     }
+
+    std::vector<AudioObjectID> AllDevices()
+    {
+        auto address = GlobalAddress(kAudioHardwarePropertyDevices);
+        UInt32 nSize = 0;
+        if(AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &address, 0, nullptr, &nSize) != kAudioHardwareNoError)
+        {
+            return {};
+        }
+        std::vector<AudioObjectID> vDevices(nSize / sizeof(AudioObjectID));
+        if(AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, nullptr,
+                                      &nSize, vDevices.data()) != kAudioHardwareNoError)
+        {
+            return {};
+        }
+        return vDevices;
+    }
+
+    std::string DeviceName(AudioObjectID nDevice)
+    {
+        CFStringRef cfName = nullptr;
+        UInt32 nNameSize = sizeof(cfName);
+        auto address = GlobalAddress(kAudioObjectPropertyName);
+        if(AudioObjectGetPropertyData(nDevice, &address, 0, nullptr, &nNameSize, &cfName) != kAudioHardwareNoError || !cfName)
+        {
+            return "";
+        }
+        char buffer[256] = {0};
+        CFStringGetCString(cfName, buffer, sizeof(buffer), kCFStringEncodingUTF8);
+        CFRelease(cfName);
+        return buffer;
+    }
+
+    bool HasOutput(AudioObjectID nDevice)
+    {
+        AudioObjectPropertyAddress address{kAudioDevicePropertyStreams, kAudioObjectPropertyScopeOutput,
+                                           kAudioObjectPropertyElementMain};
+        UInt32 nSize = 0;
+        return AudioObjectGetPropertyDataSize(nDevice, &address, 0, nullptr, &nSize) == kAudioHardwareNoError && nSize > 0;
+    }
+
+    /** the speakers built into this mac - not the headphone jack, which is
+    *   a built-in device of its own on current macs **/
+    AudioObjectID BuiltInSpeakers()
+    {
+        AudioObjectID nFallback = kAudioObjectUnknown;
+        for(AudioObjectID nCandidate : AllDevices())
+        {
+            UInt32 nTransport = 0;
+            UInt32 nSize = sizeof(nTransport);
+            auto address = GlobalAddress(kAudioDevicePropertyTransportType);
+            if(AudioObjectGetPropertyData(nCandidate, &address, 0, nullptr, &nSize, &nTransport) != kAudioHardwareNoError ||
+               nTransport != kAudioDeviceTransportTypeBuiltIn || !HasOutput(nCandidate))
+            {
+                continue;
+            }
+            //the data source tells speakers ('ispk') from headphones ('hdpn')
+            AudioObjectPropertyAddress source{kAudioDevicePropertyDataSource, kAudioObjectPropertyScopeOutput,
+                                              kAudioObjectPropertyElementMain};
+            UInt32 nSource = 0;
+            nSize = sizeof(nSource);
+            if(AudioObjectGetPropertyData(nCandidate, &source, 0, nullptr, &nSize, &nSource) == kAudioHardwareNoError &&
+               nSource == 'ispk')
+            {
+                return nCandidate;
+            }
+            if(nFallback == kAudioObjectUnknown) { nFallback = nCandidate; }
+        }
+        return nFallback;
+    }
 }
 
 HalDevice::~HalDevice()
@@ -60,35 +130,16 @@ bool HalDevice::OpenOutput(const std::string& sSpec, uint32_t nBufferFrames)
             return false;
         }
     }
+    else if(sSpec == "builtin")
+    {
+        nDevice = BuiltInSpeakers();
+    }
     else
     {
         //match by human readable name
-        auto address = GlobalAddress(kAudioHardwarePropertyDevices);
-        UInt32 nSize = 0;
-        if(AudioObjectGetPropertyDataSize(kAudioObjectSystemObject, &address, 0, nullptr, &nSize) != kAudioHardwareNoError)
+        for(AudioObjectID nCandidate : AllDevices())
         {
-            return false;
-        }
-        std::vector<AudioObjectID> vDevices(nSize / sizeof(AudioObjectID));
-        if(AudioObjectGetPropertyData(kAudioObjectSystemObject, &address, 0, nullptr,
-                                      &nSize, vDevices.data()) != kAudioHardwareNoError)
-        {
-            return false;
-        }
-        for(AudioObjectID nCandidate : vDevices)
-        {
-            CFStringRef cfName = nullptr;
-            UInt32 nNameSize = sizeof(cfName);
-            auto nameAddress = GlobalAddress(kAudioObjectPropertyName);
-            if(AudioObjectGetPropertyData(nCandidate, &nameAddress, 0, nullptr,
-                                          &nNameSize, &cfName) != kAudioHardwareNoError || !cfName)
-            {
-                continue;
-            }
-            char buffer[256] = {0};
-            CFStringGetCString(cfName, buffer, sizeof(buffer), kCFStringEncodingUTF8);
-            CFRelease(cfName);
-            if(sSpec == buffer) { nDevice = nCandidate; break; }
+            if(sSpec == DeviceName(nCandidate)) { nDevice = nCandidate; break; }
         }
     }
     if(nDevice == kAudioObjectUnknown) { return false; }
@@ -98,6 +149,28 @@ bool HalDevice::OpenOutput(const std::string& sSpec, uint32_t nBufferFrames)
     auto address = GlobalAddress(kAudioDevicePropertyBufferFrameSize);
     AudioObjectSetPropertyData(m_nDevice, &address, 0, nullptr, sizeof(nFrames), &nFrames);
     return true;
+}
+
+std::string HalDevice::Name() const
+{
+    return m_nDevice == kAudioObjectUnknown ? "" : DeviceName(m_nDevice);
+}
+
+void HalDevice::EnsureSampleRate(double dRate)
+{
+    if(m_nDevice == kAudioObjectUnknown) { return; }
+    auto address = GlobalAddress(kAudioDevicePropertyNominalSampleRate);
+    Float64 dCurrent = 0.0;
+    UInt32 nSize = sizeof(dCurrent);
+    if(AudioObjectGetPropertyData(m_nDevice, &address, 0, nullptr, &nSize, &dCurrent) != kAudioHardwareNoError ||
+       dCurrent == dRate)
+    {
+        return;
+    }
+    Float64 dWanted = dRate;
+    auto nStatus = AudioObjectSetPropertyData(m_nDevice, &address, 0, nullptr, sizeof(dWanted), &dWanted);
+    LOG_INFO("hal") << DeviceName(m_nDevice) << ": sample rate " << dCurrent << " -> " << dRate
+                    << (nStatus == kAudioHardwareNoError ? "" : " rejected");
 }
 
 void HalDevice::Close()

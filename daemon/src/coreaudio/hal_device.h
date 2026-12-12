@@ -2,6 +2,7 @@
 #include <CoreAudio/CoreAudio.h>
 #include <functional>
 #include <string>
+#include <vector>
 
 namespace aes67vsc
 {
@@ -18,8 +19,13 @@ namespace aes67vsc
 
             bool Open(const std::string& sUid, uint32_t nBufferFrames = 128);
             /** resolve an output device: "default"/"" = system default output,
-            *   else device uid, else human-readable device name **/
+            *   "builtin" = the speakers of this mac, else device uid, else
+            *   human-readable device name **/
             bool OpenOutput(const std::string& sSpec, uint32_t nBufferFrames = 256);
+            /** human-readable name of the open device **/
+            std::string Name() const;
+            /** switch the device to this rate if it runs on another one **/
+            void EnsureSampleRate(double dRate);
             void Close();
             bool IsOpen() const { return m_nDevice != kAudioObjectUnknown; }
             AudioObjectID Id() const { return m_nDevice; }

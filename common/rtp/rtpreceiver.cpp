@@ -229,6 +229,11 @@ void RtpReceiver::HandlePacket(size_t nLeg, const uint8_t* pData, size_t nSize)
     {
         m_nFirstSeq = nSeq;
         m_nFirstTs = nTs;
+        m_nNewestSeq = nSeq;
+    }
+    else if(static_cast<int16_t>(nSeq - m_nNewestSeq.load()) > 0)
+    {
+        m_nNewestSeq = nSeq;
     }
 }
 
@@ -246,19 +251,26 @@ void RtpReceiver::PlayoutLoop()
     //anchor: if the stream's rtp timestamps are on the ptp media clock, delay
     //playout so it happens exactly playout_delay after the sender's timestamp.
     //non-ptp streams (or no sync) just start with the configured buffer depth.
+    bool bAnchored = false;
     if(m_ptp.IsSynced())
     {
         uint64_t nPtpNs = m_ptp.PtpTimeNs();
         uint64_t nPtpSamples = (nPtpNs / 1000000000ULL) * SAMPLE_RATE
                              + (nPtpNs % 1000000000ULL) * SAMPLE_RATE / 1000000000ULL;
         auto nAge = static_cast<int32_t>(static_cast<uint32_t>(nPtpSamples) - m_nFirstTs.load());
-        int32_t nWaitSamples = m_nPlayoutDelayMs * SAMPLE_RATE / 1000 - nAge;
-        if(nWaitSamples > 0 && nWaitSamples < SAMPLE_RATE)
+        //a first packet between 100 ms ahead and 1 s old: its timestamp is on
+        //our media clock. anything else is a stream with a clock of its own
+        if(nAge > -SAMPLE_RATE/10 && nAge < SAMPLE_RATE)
         {
-            std::this_thread::sleep_for(std::chrono::microseconds(int64_t(nWaitSamples) * 1000000 / SAMPLE_RATE));
+            bAnchored = true;
+            int32_t nWaitSamples = m_nPlayoutDelayMs * SAMPLE_RATE / 1000 - nAge;
+            if(nWaitSamples > 0)
+            {
+                std::this_thread::sleep_for(std::chrono::microseconds(int64_t(nWaitSamples) * 1000000 / SAMPLE_RATE));
+            }
         }
     }
-    else
+    if(!bAnchored)
     {
         std::this_thread::sleep_for(std::chrono::milliseconds(m_nPlayoutDelayMs));
     }
@@ -272,7 +284,11 @@ void RtpReceiver::PlayoutLoop()
     float fBufMin = 1e9f, fBufMax = 0.f;
     auto SampleBuffer = [&]()
     {
-        float fMs = float(m_pSink->DelayFrames()) * 1000.0f / SAMPLE_RATE;
+        //what is buffered ahead of playout: the sink's queue plus the packets
+        //still waiting in the jitter buffer (a long playout delay lives there)
+        auto nWaiting = static_cast<int16_t>(m_nNewestSeq.load() - nNextSeq) + 1;
+        long nFramesAhead = m_pSink->DelayFrames() + long(std::max<int16_t>(nWaiting, 0)) * long(m_nFramesPerPacket);
+        float fMs = float(nFramesAhead) * 1000.0f / SAMPLE_RATE;
         fBufMin = std::min(fBufMin, fMs);
         fBufMax = std::max(fBufMax, fMs);
         auto now = std::chrono::steady_clock::now();

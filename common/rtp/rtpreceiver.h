@@ -112,6 +112,7 @@ namespace pan::rtp
             std::atomic<bool> m_bHaveFirst{false};
             std::atomic<uint16_t> m_nFirstSeq{0};
             std::atomic<uint32_t> m_nFirstTs{0};
+            std::atomic<uint16_t> m_nNewestSeq{0};      //highest sequence number received
             size_t m_nFramesPerPacket = 48;
 
             std::thread m_rxThread;
