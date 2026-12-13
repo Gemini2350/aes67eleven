@@ -108,6 +108,13 @@ free channel mapping:
   had when the stream started. When a stream interface shows a new address (new
   network, DHCP change, dock plugged back in), the daemon reopens all senders
   and lets connected receivers join their groups again, within about a second.
+  The PTP client does the same for its own sockets, and what it had measured
+  over the old path is dropped. While the PTP interface has no IPv4 address
+  (dock not up yet, DHCP pending) the client joins nothing and sends no
+  Delay_Req: a join without an address would land on the system's default
+  interface - on a Mac with Wi-Fi in the same subnet that is Wi-Fi, where the
+  grandmaster's messages arrive late and unevenly. PTP messages that come in
+  on an interface other than the configured ones are ignored.
 - **SAP** (RFC 2974, group `239.255.255.255` port `9875`), switched under
   "Setup & PTP" (`sap.announce`, `sap.listen`, both on by default, applied
   without a restart):

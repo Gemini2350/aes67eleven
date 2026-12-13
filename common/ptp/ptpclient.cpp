@@ -50,9 +50,16 @@ namespace
             return -1;
         }
 
-        pan::compat::JoinMulticast(nSocket, PTP_GROUP, sInterface);
-        //outgoing multicast (delay_req) leaves on the ptp interface
-        pan::compat::SetMulticastEgress(nSocket, sInterface);
+        //an interface without an address (dock not up yet, dhcp pending) is
+        //not joined at all: a join without an address lands on the system's
+        //default interface, and ptp would run over wi-fi from then on. the
+        //rx loop reopens the sockets as soon as the address is there
+        if(!pan::compat::InterfaceIp(sInterface).empty())
+        {
+            pan::compat::JoinMulticast(nSocket, PTP_GROUP, sInterface);
+            //outgoing multicast (delay_req) leaves on the ptp interface
+            pan::compat::SetMulticastEgress(nSocket, sInterface);
+        }
         uint8_t nTtl = 1;
         setsockopt(nSocket, IPPROTO_IP, IP_MULTICAST_TTL, &nTtl, sizeof(nTtl));
         return nSocket;
@@ -126,6 +133,8 @@ bool PtpClient::OpenSockets()
             continue;
         }
         m_anIfIndex[nIf] = nIfIndex;
+        m_asSocketIp[nIf] = compat::InterfaceIp(m_vInterfaces[nIf]);
+        if(nIf == 0) { m_bEgressSet = !m_asSocketIp[0].empty(); }
         m_anEventSocket[nIf] = OpenPtpSocket(PORT_EVENT, m_vInterfaces[nIf]);
         m_anGeneralSocket[nIf] = OpenPtpSocket(PORT_GENERAL, m_vInterfaces[nIf]);
         if(nIf == 0 && (m_anEventSocket[0] < 0 || m_anGeneralSocket[0] < 0)) { return false; }
@@ -161,9 +170,38 @@ void PtpClient::RxLoop()
         }
     };
     CollectSockets();
+    auto lastAddressCheck = std::chrono::steady_clock::now();
 
     while(m_bRun)
     {
+        //the sockets are tied to the address the interface had when they were
+        //opened (group membership, egress). a new address - or the first one,
+        //after a start without - needs new sockets, and what was measured over
+        //the old path is void
+        if(std::chrono::steady_clock::now() - lastAddressCheck > std::chrono::seconds(1))
+        {
+            lastAddressCheck = std::chrono::steady_clock::now();
+            bool bChanged = false;
+            for(size_t nIf = 0; nIf < m_vInterfaces.size(); nIf++)
+            {
+                if(compat::InterfaceIp(m_vInterfaces[nIf]) != m_asSocketIp[nIf]) { bChanged = true; }
+            }
+            if(bChanged)
+            {
+                LOG_INFO("ptp") << "interface address changed - reopening sockets";
+                CloseSockets();
+                OpenSockets();
+                CollectSockets();
+                lastPacket = std::chrono::steady_clock::now();
+                std::lock_guard<std::mutex> lg(m_mutex);
+                m_bAwaitFollowUp = false;
+                m_bHaveDelay = false;
+                m_qOffsetWindow.clear();
+                m_qRateWindow.clear();
+                m_qDelayWindow.clear();
+            }
+        }
+
         //total silence for 30s: reopen the sockets. covers the local-network
         //permission being granted after start (macos does not deliver to
         //memberships joined before the grant) and switch igmp hiccups
@@ -205,17 +243,22 @@ void PtpClient::RxLoop()
 
             ssize_t nSize = recvmsg(nSocket, &msg, 0);
             if(nSize < 34) { continue; }
-            lastPacket = std::chrono::steady_clock::now();
 
             uint64_t nRxNs = compat::RxTimestampHostNs(msg, HostNs());
             size_t nIngress = nInterface;
             if(int nRxIf = compat::RxIfIndex(msg))
             {
+                bool bOurs = false;
                 for(size_t nIf = 0; nIf < 2; nIf++)
                 {
-                    if(m_anIfIndex[nIf] == nRxIf) { nIngress = nIf; }
+                    if(m_anIfIndex[nIf] == nRxIf) { nIngress = nIf; bOurs = true; }
                 }
+                //came in on an interface that is not ours (another program
+                //joined the group there, e.g. on wi-fi in the same subnet):
+                //its timing says nothing about our path
+                if(!bOurs) { continue; }
             }
+            lastPacket = std::chrono::steady_clock::now();
 
             char sFrom[INET_ADDRSTRLEN] = {0};
             inet_ntop(AF_INET, &from.sin_addr, sFrom, sizeof(sFrom));
@@ -504,6 +547,9 @@ void PtpClient::AddOffsetSample(double dOffsetNs)
 
 void PtpClient::SendDelayReq()
 {
+    //without an address the socket has no egress interface set: the request
+    //would leave on the system's default interface
+    if(!m_bEgressSet.load()) { return; }
     uint8_t buffer[44] = {0};
     buffer[0] = DELAY_REQ;
     buffer[1] = 2;                              //version

@@ -98,6 +98,8 @@ namespace pan::ptp
             std::array<int, 2> m_anEventSocket{-1, -1};     //319, per interface
             std::array<int, 2> m_anGeneralSocket{-1, -1};   //320, per interface
             std::array<int, 2> m_anIfIndex{0, 0};           //for IP_PKTINFO attribution
+            std::array<std::string, 2> m_asSocketIp;        //address each interface had when its sockets were opened
+            std::atomic<bool> m_bEgressSet{false};          //the primary interface had one: delay_req can leave on it
             ClockIdentity m_ownIdentity{};
 
             std::thread m_rxThread;
