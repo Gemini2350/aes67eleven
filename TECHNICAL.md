@@ -195,6 +195,13 @@ servo is hardened against them, but bare metal remains clearly better.
   receivers, sources and flows can be changed by controllers and persist;
   BCP-008-01/-02 monitors with statusReportingDelay per spec; BCP-002-02 asset tags
   (read-only via IS-13).
+- **Finding the registry**: unicast DNS-SD (`_nmos-register._tcp`, then
+  `_nmos-registration._tcp`) in the DNS search domains, best `pri` first; a
+  registry typed into the settings takes precedence. On macOS the search domains
+  of *every* network service are asked, each at its own name servers —
+  `/etc/resolv.conf` only carries the primary service, so a registry announced
+  in the domain of the media interface was missed while Wi-Fi was primary
+  (up to 0.3.8).
 - Every resource owns its label, description, tags and IS-04 version: patching
   one never changes another. Unset labels fall back to fixed names
   ("AES67eleven sender 1"), they do not follow the device or sender label. New

@@ -64,6 +64,10 @@ target_compile_options(aes67-common PRIVATE
 )
 find_package(Threads REQUIRED)
 target_link_libraries(aes67-common PUBLIC Threads::Threads resolv)
+if(APPLE)
+    #dns-sd reads the search domains of every network service
+    target_link_libraries(aes67-common PUBLIC "-framework SystemConfiguration" "-framework CoreFoundation")
+endif()
 
 # ---- daemon (macos) / gateway (linux, headless docker build) ----
 if(APPLE)
