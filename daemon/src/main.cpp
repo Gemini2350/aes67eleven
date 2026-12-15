@@ -42,6 +42,7 @@
 #include "nmos/connection.h"
 #include "nmos/is12.h"
 #include "nmos/node.h"
+#include "nmos/system.h"
 #include "ptp/ptpclient.h"
 #include "rtp/rtpreceiver.h"
 #include "rtp/rtpsender.h"
@@ -342,9 +343,45 @@ int main(int argc, char** argv)
     };
 
     //---- engine ----
+    //IS-09: the network's System API comes first - its ptp domain and announce
+    //receipt timeout apply before the clock starts, so the clock does not lock
+    //onto the configured domain only to leave it a moment later. No System API
+    //(or none that answers within three seconds): the node's own settings.
+    nmos::SystemApi systemApi;
+    systemApi.Run(Config::Get().GetValue<bool>("nmos.use_system_api", true));
+    systemApi.WaitForFirstRound(3000);
+
     ptp::PtpClient ptpClient;
-    ptpClient.SetAutoDomain(Config::Get().GetValue<bool>("ptp.domain_auto", true));
-    ptpClient.Run(Interfaces(), Config::Get().GetValue<int>("ptp.domain", 0));
+    //the domain the clock is to run on: the System API's when it gives one
+    //(then without auto domain - IS-09 wins), else the configured one
+    auto PtpDomain = [&]() -> int
+    {
+        auto global = systemApi.Current();
+        return global && global->nPtpDomain ? *global->nPtpDomain : Config::Get().GetValue<int>("ptp.domain", 0);
+    };
+    auto ApplySystemPtp = [&](const std::optional<nmos::SystemApi::Global>& global)
+    {
+        ptpClient.SetAnnounceReceiptTimeout(global && global->nAnnounceReceiptTimeout ? *global->nAnnounceReceiptTimeout : 0);
+        if(global && global->nPtpDomain)
+        {
+            ptpClient.SetAutoDomain(false);
+            ptpClient.SetDomain(*global->nPtpDomain);
+        }
+        else
+        {
+            //given back: with auto domain the clock stays where it is and
+            //moves on its own if that domain falls silent
+            bool bAuto = Config::Get().GetValue<bool>("ptp.domain_auto", true);
+            ptpClient.SetAutoDomain(bAuto);
+            if(!bAuto) { ptpClient.SetDomain(Config::Get().GetValue<int>("ptp.domain", 0)); }
+        }
+    };
+    {
+        auto global = systemApi.Current();
+        ptpClient.SetAnnounceReceiptTimeout(global && global->nAnnounceReceiptTimeout ? *global->nAnnounceReceiptTimeout : 0);
+        ptpClient.SetAutoDomain(!(global && global->nPtpDomain) && Config::Get().GetValue<bool>("ptp.domain_auto", true));
+    }
+    ptpClient.Run(Interfaces(), PtpDomain());
 
     TxFanout txFanout;
     RxMixer rxMixer;
@@ -714,6 +751,14 @@ int main(int argc, char** argv)
     //---- nmos ----
     nmos::NmosNode node(ptpClient, vSenders, vReceivers);
     nmos::NmosNode::Callbacks callbacks;
+    //from here on the System API's values go to the clock and the node as they come
+    auto ApplySystem = [&](const std::optional<nmos::SystemApi::Global>& global)
+    {
+        node.SetHeartbeatInterval(global && global->nHeartbeatInterval ? *global->nHeartbeatInterval : 5);
+        ApplySystemPtp(global);
+    };
+    systemApi.SetCallback(ApplySystem);
+    ApplySystem(systemApi.Current());
     //what each receiver is connected to, to join again when the interface
     //address changes (index as vReceivers, guarded by topologyMutex)
     std::vector<std::optional<rtp::SdpSession>> vRxSessions;
@@ -1150,6 +1195,13 @@ int main(int argc, char** argv)
         for(const auto& deck : playerDecks) { js["players"].push_back(deck.Status()); }
         js["config"] = Config::Get().GetJson();
         js["nmos"] = node.GetStatusJson();
+        js["nmos"]["system"] = systemApi.GetStatusJson();
+        {
+            //where the clock's domain comes from: system (IS-09) | auto | manual
+            auto global = systemApi.Current();
+            js["ptp"]["domain_source"] = global && global->nPtpDomain ? "system"
+                                       : Config::Get().GetValue<bool>("ptp.domain_auto", true) ? "auto" : "manual";
+        }
         js["sap"] = sap.GetStatusJson();
         js["nmos"]["server_up"] = bNmosUp;      //false = node api port is taken
         js["device"] = {
@@ -1635,8 +1687,15 @@ int main(int argc, char** argv)
                               if(vRxSessions[nRx]) { StartReceiver(nRx, *vRxSessions[nRx]); }
                           }
                       }
-                      if(sKey == "ptp.domain") { ptpClient.SetDomain(jsValue.get<int>()); }
-                      if(sKey == "ptp.domain_auto") { ptpClient.SetAutoDomain(jsValue.get<bool>()); }
+                      //the System API's domain wins: the node's own are kept
+                      //for when it is gone, they do not move the clock now
+                      {
+                          auto global = systemApi.Current();
+                          bool bSystemDomain = global && global->nPtpDomain;
+                          if(sKey == "ptp.domain" && !bSystemDomain) { ptpClient.SetDomain(jsValue.get<int>()); }
+                          if(sKey == "ptp.domain_auto" && !bSystemDomain) { ptpClient.SetAutoDomain(jsValue.get<bool>()); }
+                      }
+                      if(sKey == "nmos.use_system_api") { systemApi.SetEnabled(jsValue.get<bool>()); }
                       if(sKey == "receiver.monitor_left" || sKey == "receiver.monitor_right")
                       {
                           if(!vReceivers.empty())
@@ -1656,7 +1715,7 @@ int main(int argc, char** argv)
                       //new interface set: restart ptp (amber+blue monitoring) and
                       //every running sender; receivers re-join when their
                       //interface shows a new address, or on the next patch
-                      ptpClient.Run(Interfaces(), Config::Get().GetValue<int>("ptp.domain", 0));
+                      ptpClient.Run(Interfaces(), PtpDomain());
                       for(size_t n = 0; n < vSenders.size(); n++) { setRestart.insert(n); }
                   }
                   for(size_t n : setRestart)
@@ -1709,6 +1768,7 @@ int main(int argc, char** argv)
                     {
                         LOG_INFO("main") << "host addresses changed - re-announcing nmos resources";
                         node.BumpVersion();
+                        systemApi.Refresh();    //another network may have another System API, or none
                     }
                     vLastIps = vIps;
                 }
@@ -1988,6 +2048,7 @@ int main(int argc, char** argv)
     housekeeping.join();
 
     LOG_INFO("main") << "shutting down";
+    systemApi.Stop();   //its callback reaches into the clock and the node
     if(captureThread.joinable()) { captureThread.join(); }
     web.Stop();
     node.Stop();

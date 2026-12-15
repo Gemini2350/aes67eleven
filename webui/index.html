@@ -186,7 +186,9 @@
                     <input id="set-reg-port" size="5" placeholder="8010">
                 </td></tr>
                 <tr><td>Node API port</td><td><input id="set-nmos-port" size="6"></td></tr>
+                <tr><td>System API <span class="hint" data-tip="IS-09: when the network announces a System API (DNS-SD), its values apply instead of this node's own - how often the node reports to the registry, the PTP domain and how long a silent PTP master is kept. Applies right away, without Save."></span></td><td><label class="switch"><input type="checkbox" id="set-system-api"><span></span></label> <span class="sub" id="set-system-state" style="text-transform:none"></span></td></tr>
             </table>
+            <div class="sub" id="set-system-status" style="text-transform:none"></div>
             <div class="sub" id="set-nmos-status" style="text-transform:none">–</div>
             <div class="sub" id="set-version">–</div>
         </div>

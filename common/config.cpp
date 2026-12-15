@@ -73,7 +73,8 @@ namespace
             {"nmos", {
                 {"enabled", true},
                 {"http_port", 8080},
-                {"registry_override", ""}           //empty = discover via dns-sd
+                {"registry_override", ""},          //empty = discover via dns-sd
+                {"use_system_api", true}            //IS-09: heartbeat interval and ptp settings from the network's system api
             }},
             {"web", {
                 {"port", 8180},

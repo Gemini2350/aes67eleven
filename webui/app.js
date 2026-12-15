@@ -204,8 +204,29 @@ function render() {
         } else {
             pill($("set-nmos-pill"), nmos.status || "searching…", "warn");
             $("set-nmos-status").textContent = nmos.status === "no registry found"
-                ? "no registry found via DNS-SD — enter one manually" : (nmos.status || "starting…");
+                ? "no registry found via DNS-SD — enter one manually" +
+                  (nmos.discovery_note ? " (" + nmos.discovery_note + ")" : "")
+                : (nmos.status || "starting…");
         }
+        /* IS-09: what the network's System API gives, and what it replaces */
+        const sys = nmos.system || {};
+        const words = {"in use": "in use", "none announced": "none announced", "not reachable": "not reachable",
+                       "searching": "searching…", "off": "off"};
+        $("set-system-state").textContent = words[sys.status] || "";
+        let text = "";
+        if (sys.status === "in use") {
+            const parts = [];
+            if (sys.heartbeat_interval != null) parts.push(`heartbeat every ${sys.heartbeat_interval} s`);
+            if (sys.ptp_domain != null) parts.push(`PTP domain ${sys.ptp_domain}`);
+            if (sys.announce_receipt_timeout != null) parts.push(`announce receipt timeout ${sys.announce_receipt_timeout}`);
+            text = `System API ${sys.url}: ` + (parts.join(" · ") || "no values for this node");
+            if (sys.syslog || sys.syslogv2) text += " · its syslog server is not used";
+        } else if (sys.status === "none announced") {
+            text = "no System API announced — this node's own settings apply" + (sys.note ? " (" + sys.note + ")" : "");
+        } else if (sys.status === "not reachable") {
+            text = "System API not reachable — this node's own settings apply" + (sys.note ? " (" + sys.note + ")" : "");
+        }
+        $("set-system-status").textContent = text;
     }
     renderDashStreams(mon);
 
@@ -279,7 +300,14 @@ function render() {
     pill($("ptp-state"), ptp.synced ? "Locked" : "Not synced", ptp.synced ? "ok" : "warn");
     ptpClock = ptp.synced && ptp.time_ms ? {ms: ptp.time_ms, at: performance.now(), utc: ptp.utc_offset ?? 37} : null;
     $("ptp-identity").textContent = ptp.identity || "–";
-    $("ptp-active-domain").textContent = (ptp.domain ?? "–") + (ptp.domain_auto ? " (auto)" : "") +
+    /* the System API's domain wins: the node's own fields wait until it is gone */
+    const systemDomain = ptp.domain_source === "system";
+    for (const id of ["ptp-domain", "ptp-domain-auto"]) {
+        $(id).disabled = systemDomain;
+        $(id).parentElement.title = systemDomain ? "Set by the network's System API (IS-09)" : "";
+    }
+    $("ptp-active-domain").textContent = (ptp.domain ?? "–") +
+        (systemDomain ? " (System API)" : ptp.domain_auto ? " (auto)" : "") +
         ((ptp.domains_seen || []).length > 1 ? " · seen: " + ptp.domains_seen.join(", ") : "");
     $("ptp-offset").textContent = ptp.synced ? fmtNs(ptp.correction_ns) : "–";
     $("ptp-delay").textContent = fmtNs(ptp.mean_path_delay_ns);
@@ -912,6 +940,7 @@ $("set-save").onclick = async () => {
 };
 $("ptp-domain").onchange = () => setConfig({"ptp.domain": parseInt($("ptp-domain").value, 10)});
 $("ptp-domain-auto").onchange = () => setConfig({"ptp.domain_auto": $("ptp-domain-auto").checked});
+$("set-system-api").onchange = () => setConfig({"nmos.use_system_api": $("set-system-api").checked});
 
 /* interface dropdowns from the live interface list */
 async function loadInterfaceOptions() {
@@ -959,6 +988,7 @@ async function loadConfig() {
     }
     $("ptp-domain").value = config.ptp.domain;
     $("ptp-domain-auto").checked = config.ptp.domain_auto !== false;
+    $("set-system-api").checked = config.nmos.use_system_api !== false;
     $("set-version").textContent = "AES67eleven " + (status.version || "");
 }
 

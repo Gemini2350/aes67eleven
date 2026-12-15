@@ -1,4 +1,5 @@
 #include "ptpclient.h"
+#include <algorithm>
 #include <arpa/inet.h>
 #include <cstring>
 #include <net/if.h>
@@ -337,6 +338,7 @@ void PtpClient::HandleAnnounce(const uint8_t* pData, size_t nSize, const std::st
                         << " (" << (nInterface == 0 ? "amber" : "blue") << ")";
     }
     foreign.aAnnounceCount[nInterface]++;
+    foreign.nLogAnnounceInterval = static_cast<int8_t>(pData[33]);
     foreign.aDataset[nInterface] = ds;
     foreign.lastSeen = std::chrono::steady_clock::now();
     if(nInterface == 0)
@@ -601,6 +603,22 @@ void PtpClient::HandleDelayResp(const uint8_t* pData, size_t nSize)
     }
 }
 
+/** how long a master may stay silent. Without a receipt timeout from the
+*   System API: 6 seconds. With one: that many of the master's own announce
+*   intervals, as IEEE 1588 defines it - never under half a second, which a
+*   software clock on a busy host could not tell from jitter.
+**/
+std::chrono::milliseconds PtpClient::AnnounceTimeout(const ForeignMaster& foreign) const
+{
+    int nIntervals = m_nAnnounceReceiptTimeout.load();
+    if(nIntervals <= 0) { return std::chrono::milliseconds(6000); }
+    //the profiles in use go from 1/8 s (ST 2059-2) to 16 s; anything else is a broken header
+    int nLog = foreign.nLogAnnounceInterval;
+    if(nLog < -3 || nLog > 4) { nLog = 1; }
+    double dIntervalMs = nLog >= 0 ? 1000.0 * (1 << nLog) : 1000.0 / (1 << -nLog);
+    return std::chrono::milliseconds(std::max<int64_t>(500, static_cast<int64_t>(nIntervals * dIntervalMs)));
+}
+
 void PtpClient::TimerLoop()
 {
     int nTick = 0;
@@ -617,7 +635,7 @@ void PtpClient::TimerLoop()
             //age out silent masters
             for(auto it = m_mForeign.begin(); it != m_mForeign.end();)
             {
-                if(now - it->second.lastSeen > std::chrono::milliseconds(6000))
+                if(now - it->second.lastSeen > AnnounceTimeout(it->second))
                 {
                     LOG_WARN("ptp") << "announce timeout for " << IdentityToString(it->first.clockIdentity);
                     it = m_mForeign.erase(it);
@@ -718,6 +736,7 @@ json PtpClient::GetStatusJson() const
     json js;
     js["domain"] = m_nDomain.load();
     js["domain_auto"] = m_bAutoDomain.load();
+    js["announce_receipt_timeout"] = m_nAnnounceReceiptTimeout.load() > 0 ? json(m_nAnnounceReceiptTimeout.load()) : json();
     js["domains_seen"] = json::array();
     for(const auto& [nDomain, seen] : m_mDomainSeen)
     {
@@ -770,6 +789,8 @@ json PtpClient::GetStatusJson() const
             {"time_traceable", ds.bTimeTraceable},
             {"freq_traceable", ds.bFreqTraceable},
             {"announces", foreign.nAnnounceCount},
+            {"announce_interval_log", foreign.nLogAnnounceInterval},
+            {"announce_timeout_ms", AnnounceTimeout(foreign).count()},
             {"seen_seconds", age},
             {"selected", foreign.bSelected},
             {"bmca", foreign.sBmcaInfo},

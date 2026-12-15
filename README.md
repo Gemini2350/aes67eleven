@@ -20,6 +20,8 @@ Linux as a Docker gateway.
   1 ms), placed anywhere on the device channels.
 - **ST 2022-7** seamless redundancy on two interfaces.
 - **NMOS**: IS-04, IS-05, IS-08, IS-12, IS-13, BCP-008 sender and receiver monitors.
+  With a System API on the network (IS-09) the node takes its heartbeat interval
+  and PTP domain from there.
 - **SAP** announcement and discovery, for gear without NMOS (Dante in AES67
   mode, Ravenna, …).
 - **Web UI** with stream tiles, level meters and PTP status, plus a four-deck

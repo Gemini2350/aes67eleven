@@ -1,4 +1,5 @@
 #include "node.h"
+#include <algorithm>
 #include <chrono>
 #include <fstream>
 #include <cstring>
@@ -682,6 +683,15 @@ bool NmosNode::RegisterAll(const std::string& sRegistryUrl, bool bOnlyChanged)
     return true;
 }
 
+void NmosNode::SetHeartbeatInterval(int nSeconds)
+{
+    nSeconds = std::max(1, std::min(nSeconds, 1000));
+    if(m_nHeartbeatMs.exchange(nSeconds * 1000) != nSeconds * 1000)
+    {
+        LOG_INFO("nmos") << "heartbeat every " << nSeconds << " s";
+    }
+}
+
 void NmosNode::RegistrationLoop()
 {
     int nSinceDiscovery = 999;
@@ -690,6 +700,7 @@ void NmosNode::RegistrationLoop()
 
     while(m_bRun)
     {
+        const auto passStart = std::chrono::steady_clock::now();
         auto sOverride = Config::Get().GetValue<std::string>("nmos.registry_override", "");
 
         if(!bRegistered)
@@ -716,11 +727,22 @@ void NmosNode::RegistrationLoop()
                         sOverride.insert(nHost + sAuthority.size(), ":8010");
                     }
                 }
-                vRegistries = {{sOverride, 0, ""}};
+                RegistryEntry entry;
+                entry.sUrl = sOverride;
+                entry.nPriority = 0;
+                vRegistries = {entry};
             }
             else if(++nSinceDiscovery >= 5)
             {
-                vRegistries = DiscoverRegistries();
+                //a name server that does not answer takes seconds: do not make Stop() wait for it
+                std::string sNote;
+                auto found = DiscoverWhile(m_bRun, [](std::string* psNote) { return DiscoverRegistries(psNote); }, &sNote);
+                if(!found) { break; }
+                vRegistries = std::move(*found);
+                std::lock_guard<std::mutex> lg(m_mutex);
+                m_sDiscoveryNote = sNote;
+                m_vDiscovered = vRegistries;
+                m_bDiscovered = true;
                 nSinceDiscovery = 0;
             }
 
@@ -784,13 +806,19 @@ void NmosNode::RegistrationLoop()
             }
         }
 
-        for(int i = 0; i < 25 && m_bRun; i++)
+        //registered: until the next heartbeat is due, counted from the start
+        //of this pass, so the interval holds whatever the pass itself took.
+        //not registered: a short pause before the next attempt
+        const auto due = passStart + std::chrono::milliseconds(m_nHeartbeatMs.load());
+        for(int i = 0; m_bRun && (bRegistered ? std::chrono::steady_clock::now() < due : i < 25); i++)
         {
-            std::this_thread::sleep_for(std::chrono::milliseconds(bRegistered ? 200 : 80));
+            std::this_thread::sleep_for(std::chrono::milliseconds(bRegistered ? 100 : 80));
             //push is-05/config changes to the registry right away instead of
             //waiting out the full heartbeat interval - controllers see the
             //switch immediately
             if(bRegistered && m_nVersion.load() != m_nRegisteredVersion.load()) { break; }
+            //a shorter interval takes effect at once
+            if(bRegistered && std::chrono::steady_clock::now() >= passStart + std::chrono::milliseconds(m_nHeartbeatMs.load())) { break; }
         }
     }
 
@@ -1129,6 +1157,18 @@ json NmosNode::GetStatusJson() const
         {"connected_sender_ids", jsConnections},
         {"registry", m_sRegistry},
         {"status", m_sRegistryStatus},
+        {"heartbeat_interval", m_nHeartbeatMs.load() / 1000},
+        {"discovery_note", m_sDiscoveryNote},       //why dns-sd found no registry, per search domain
+        {"discovery_done", m_bDiscovered},          //a first lookup is through
+        {"discovered", [this]
+        {
+            json jsFound = json::array();
+            for(const auto& registry : m_vDiscovered)
+            {
+                jsFound.push_back({{"url", registry.sUrl}, {"priority", registry.nPriority}, {"domain", registry.sDomain}});
+            }
+            return jsFound;
+        }()},
         {"port", m_nPort}
     };
 }

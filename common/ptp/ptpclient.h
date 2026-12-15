@@ -36,6 +36,11 @@ namespace pan::ptp
             /** auto: hop to whichever domain actually carries announces when
             *   the configured one stays silent (manual value = fallback) **/
             void SetAutoDomain(bool bAuto) { m_bAutoDomain = bAuto; }
+            /** a master is dropped after this many of its announce intervals
+            *   without an announce (IEEE 1588 announceReceiptTimeout, 2..10 -
+            *   the network's System API gives it, IS-09). 0: after 6 seconds,
+            *   whatever the interval **/
+            void SetAnnounceReceiptTimeout(int nIntervals) { m_nAnnounceReceiptTimeout = nIntervals; }
             int Domain() const { return m_nDomain.load(); }
 
             bool IsSynced() const { return m_bSynced.load(); }
@@ -71,6 +76,7 @@ namespace pan::ptp
                 std::chrono::steady_clock::time_point firstSeen;
                 std::string sAddress;
                 std::string sBmcaInfo;      //"selected" or "loses to <id> on <field>"
+                int nLogAnnounceInterval = 1;   //logMessageInterval of its announces: 2^n seconds
                 bool bSelected = false;
             };
 
@@ -83,6 +89,7 @@ namespace pan::ptp
             void HandleFollowUp(const uint8_t* pData, size_t nSize);
             void HandleDelayResp(const uint8_t* pData, size_t nSize);
             void RunBmca();
+            std::chrono::milliseconds AnnounceTimeout(const ForeignMaster& foreign) const;
             void SendDelayReq();
             void CompleteMeasurement(uint64_t nT1, uint64_t nT2);
             void AddOffsetSample(double dOffsetNs);
@@ -93,6 +100,7 @@ namespace pan::ptp
             std::vector<std::string> m_vInterfaces;
             std::atomic<int> m_nDomain{0};
             std::atomic<bool> m_bAutoDomain{true};
+            std::atomic<int> m_nAnnounceReceiptTimeout{0};  //announce intervals, 0 = fixed 6 s
             //announce activity per domain (guarded by m_mutex) for auto detection
             std::map<int, std::pair<uint64_t, std::chrono::steady_clock::time_point>> m_mDomainSeen;
             std::array<int, 2> m_anEventSocket{-1, -1};     //319, per interface

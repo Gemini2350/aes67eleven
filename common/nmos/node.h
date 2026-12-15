@@ -10,6 +10,7 @@
 #include <vector>
 #include "json.hpp"
 #include "channelmapping.h"
+#include "dnssd.h"
 #include "rtp/sdp.h"
 
 struct mg_context;
@@ -75,6 +76,10 @@ namespace pan::nmos
             Is12Server* GetIs12() { return m_pIs12.get(); }
             ConnectionApi* GetConnection() { return m_pConnection.get(); }
             void BumpVersion();     //something changed -> wake the registration loop
+            /** seconds between two heartbeats to the registry; 5 is what IS-04
+            *   suggests, the network's System API (IS-09) may say otherwise **/
+            void SetHeartbeatInterval(int nSeconds);
+            int HeartbeatInterval() const { return m_nHeartbeatMs.load() / 1000; }
             //the channel mapping changed: new version for the device and these sources
             void MappingChanged(const std::vector<std::string>& vSourceIds);
 
@@ -126,6 +131,7 @@ namespace pan::nmos
             std::atomic<bool> m_bRun{false};
             std::atomic<uint64_t> m_nVersion{0};            //wake counter, not a resource version
             std::atomic<uint64_t> m_nRegisteredVersion{0};
+            std::atomic<int> m_nHeartbeatMs{5000};
             struct ResourceStamp { std::string sContent, sVersion; };
             mutable std::mutex m_stampMutex;
             mutable std::map<std::string, ResourceStamp> m_mapStamps;   //by resource id
@@ -134,5 +140,8 @@ namespace pan::nmos
             mutable std::mutex m_mutex;
             std::string m_sRegistry;        //current registry url or empty
             std::string m_sRegistryStatus;  //for the ui
+            std::string m_sDiscoveryNote;   //why the last dns-sd lookup found nothing
+            std::vector<ServiceEntry> m_vDiscovered;    //what it found, best first
+            bool m_bDiscovered = false;     //a first lookup is through
     };
 }

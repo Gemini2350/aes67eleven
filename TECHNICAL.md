@@ -190,18 +190,47 @@ servo is hardened against them, but bare metal remains clearly better.
 
 ## NMOS / AMWA conformance
 
-- IS-04 v1.3 (Node), IS-05 v1.1 (Connection), IS-12/MS-05 (Control, WebSocket),
+- IS-04 v1.3 (Node), IS-05 v1.1 (Connection), IS-09 v1.0 (System, as a client),
+  IS-12/MS-05 (Control, WebSocket),
   **IS-13 v1.0 (Annotation)** — labels/descriptions/tags of node, device, senders,
   receivers, sources and flows can be changed by controllers and persist;
   BCP-008-01/-02 monitors with statusReportingDelay per spec; BCP-002-02 asset tags
   (read-only via IS-13).
-- **Finding the registry**: unicast DNS-SD (`_nmos-register._tcp`, then
-  `_nmos-registration._tcp`) in the DNS search domains, best `pri` first; a
-  registry typed into the settings takes precedence. On macOS the search domains
-  of *every* network service are asked, each at its own name servers —
-  `/etc/resolv.conf` only carries the primary service, so a registry announced
-  in the domain of the media interface was missed while Wi-Fi was primary
-  (up to 0.3.8).
+- **Finding the registry and the System API**: unicast DNS-SD in the DNS search
+  domains (`_nmos-register._tcp`, then `_nmos-registration._tcp`; `_nmos-system._tcp`),
+  best `pri` first; a registry typed into the settings takes precedence. One
+  lookup for macOS, Linux and iOS (`common/nmos/dnssd`): domains and name servers
+  come from the system resolver, which also works where there is no
+  `/etc/resolv.conf`. On macOS the search domains of *every* network service are
+  asked as well, each at its own name servers — the system resolver only knows the
+  primary service, so a registry announced in the domain of the media interface
+  was missed while Wi-Fi was primary (up to 0.3.8). No mDNS. Registries that
+  announce another version than v1.3 or `https` are left out. A name server that
+  does not answer costs seconds; the lookups run on a thread of their own, so a
+  node that is being stopped does not wait for them.
+- **IS-09 v1.0 (System API, client side)**: at start the node looks for a System
+  API, reads `/x-nmos/system/v1.0/global` and takes from it
+  - `is04.heartbeat_interval` — seconds between two heartbeats to the registry
+    (5 without),
+  - `ptp.domain_number` — the PTP domain. **It wins**: auto domain is off and the
+    node's own domain field is ignored for as long as a System API gives one, also
+    when that domain is silent and another one carries announces,
+  - `ptp.announce_receipt_timeout` — a PTP master is dropped after that many of
+    its own announce intervals without an announce, never under 0.5 s (6 s flat
+    without).
+
+  `syslog`/`syslogv2` are shown, not used: the node has no syslog output. System
+  APIs with another version or `https` are left out; of several the best `pri` is
+  taken, equal ones at random, and the next one when it answers 5xx or not at all.
+  Beyond what IS-09 asks (once per start): the resource is read again every 30 s,
+  so a change there arrives without a restart; after three failed reads another
+  System API is looked for, and when none is left the values are given back and
+  the node's own settings apply again. Without a System API the node keeps
+  looking, every 20 s at the most, and at once when its addresses change. The
+  start waits up to 3 s for the first answer, so the clock does not lock onto the
+  wrong domain first. System id and version are kept in the config
+  (`nmos.system_seen`); a change since the last start is logged. Switch:
+  `nmos.use_system_api` (Settings → NMOS → System API), on by default.
 - Every resource owns its label, description, tags and IS-04 version: patching
   one never changes another. Unset labels fall back to fixed names
   ("AES67eleven sender 1"), they do not follow the device or sender label. New
@@ -252,6 +281,15 @@ tiles in the web UI; a change on either side shows on the other.
   constraint tests do not apply, no input has such a constraint).
 
 ## Verification
+
+- Host test `tests/is09_test.cpp` (`cmake -DAES67_BUILD_TESTS=ON`, then `ctest`):
+  the DNS-SD lookup and the IS-09 client against a DNS server and System APIs on
+  the loopback interface — priorities, unusable and silent ones, a change of the
+  resource, failover, giving the values back. Nothing leaves the machine.
+  `tests/fake_dns.h` is that DNS server, for other host tests too.
+- AMWA nmos-testing IS-09-02 against the Linux gateway, unicast DNS-SD: the four
+  tests that apply pass; the two mDNS tests do not apply (no mDNS), the last one
+  is a manual check.
 
 - `api/status` provides PTP offset/rate (`ptp.rate_ppm`), sender pacing
   (`late_avg_us`/`late_max_us`), ring fill levels (`device.*`), driver clock echo

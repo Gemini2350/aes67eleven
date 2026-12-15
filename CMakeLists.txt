@@ -50,6 +50,7 @@ add_library(aes67-common STATIC
     common/nmos/channelmapping.cpp
     common/nmos/is12.cpp
     common/nmos/dnssd.cpp
+    common/nmos/system.cpp
     common/web/server.cpp
     third_party/civetweb.c
 )
@@ -116,4 +117,14 @@ add_executable(aes67vsc-gateway
 target_include_directories(aes67vsc-gateway PRIVATE daemon/src)
 target_compile_options(aes67vsc-gateway PRIVATE -Wall -Wextra -Wno-unused-parameter)
 target_link_libraries(aes67vsc-gateway PRIVATE aes67-common rt)
+endif()
+
+# ---- host tests: nothing leaves the machine. cmake -DAES67_BUILD_TESTS=ON, then ctest ----
+option(AES67_BUILD_TESTS "build the host tests" OFF)
+if(AES67_BUILD_TESTS)
+    enable_testing()
+    add_executable(is09_test tests/is09_test.cpp)
+    target_compile_options(is09_test PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    target_link_libraries(is09_test PRIVATE aes67-common)
+    add_test(NAME is09 COMMAND is09_test)
 endif()
